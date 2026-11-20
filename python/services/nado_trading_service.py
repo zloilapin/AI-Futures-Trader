@@ -240,8 +240,8 @@ class NadoTradingService(BaseTradingService):
                         spot_usdc = float(spot.balance.amount) / 1e18
                         break
             
-            # If spot_usdc is 0 but we have health.assets, fallback to assets just in case
-            if spot_usdc == 0.0 and hasattr(summary, "healths") and len(summary.healths) > 0:
+            # If spot_usdc is < 1.0 but we have health.assets, fallback to assets just in case
+            if spot_usdc < 1.0 and hasattr(summary, "healths") and len(summary.healths) > 0:
                 spot_usdc = float(summary.healths[0].assets) / 1e18
                 
             positions = await self.get_active_positions()
