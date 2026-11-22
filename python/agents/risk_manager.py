@@ -6,7 +6,13 @@ from typing import Dict, Any, Optional, Tuple, List
 from agents.base_agent import BaseAgent
 from core.logger import TradeLogger
 from core.llm_client import LLMClient
-from core.config import config
+from core.config import (
+    config,
+    CLOB_MIN_NOTIONAL_USD,
+    CLOB_SAFE_BUMP_USD,
+    CLOB_SAFE_BUMP_MAJORS_USD,
+    MACRO_LEADER_EXEMPT_ASSETS,
+)
 
 def _extract_cand_field(cand: Any, key: str, default: Any = None) -> Any:
     """Defensively extracts a field from a dictionary, dataclass, or Pydantic model."""
@@ -1271,7 +1277,7 @@ class RiskManager(BaseAgent):
             tp_dist_base = max(atr_14 * tp_mult, current_price * min_tp_ratio)
         else:
             # Lever 5: Volatility-Adaptive Stop Loss Clamp with Structural Anchor (Step 4)
-            is_major = base_asset in ["BTC", "ETH", "XAUT", "QQQ"]
+            is_major = base_asset in MACRO_LEADER_EXEMPT_ASSETS
             min_sl_dist = current_price * (0.008 if is_major else 0.010)  # 0.8% floor for majors/TradFi, 1.0% for altcoins
             max_sl_dist = current_price * (0.022 if is_major else 0.055)  # 2.2% ceiling for majors/TradFi, 5.5% for volatile altcoins
             raw_sl_dist = atr_14 * sl_mult if atr_14 > 0 else (current_price * 0.015)
@@ -1320,19 +1326,6 @@ class RiskManager(BaseAgent):
                     or "RETEST" in str(_extract_cand_field(ceo_decision, "reasoning_en", "")).upper()
                     or "RETEST" in str(_extract_cand_field(ceo_decision, "reasoning", "")).upper()
                 )
-
-                # Asset-Tier Dynamic Ceilings (Block 02 Post-Audit Patch):
-                # Tier 1 (BTC-USD, ETH-USD): base 1.65%, floor 1.20%, cap 1.75%
-                # Tier 2 (SOL-USD, BNB-USD): base 2.35%, floor 1.60%, cap 2.50%
-                # Tier 3 (ZEC-USD, HYPE-USD, LIT-USD, and other high-beta alts): base 3.10%, floor 1.95%, cap 3.25%
-                clean_sym = str(symbol or _extract_cand_field(ceo_decision, "symbol", "")).replace('/', '-').upper()
-                base_coin = clean_sym.split('-')[0].strip()
-                if base_coin in ("BTC", "ETH", "XAUT", "QQQ"):
-                    tier_base_pct, tier_min_pct, tier_max_pct = 1.65, 1.20, 1.75
-                elif base_coin in ("SOL", "BNB"):
-                    tier_base_pct, tier_min_pct, tier_max_pct = 2.35, 1.60, 2.50
-                else:
-                    tier_base_pct, tier_min_pct, tier_max_pct = 3.10, 1.95, 3.25
 
                 # 1. Dynamic Formula (Unified ATR_1h_pct contract):
                 # max_sl_dist_allowed = clip(1.85 * atr_1h_pct, 1.25, 3.50)
@@ -1536,7 +1529,7 @@ class RiskManager(BaseAgent):
         # Strict Risk/Reward Floor Validation (UNIVERSAL — applies to ALL strategy modes):
         # min_rr_required is loaded from profile rules and MUST be enforced here.
         if candidate_net_rr < min_rr_required:
-            calc_notional = 108.50 if base_asset in ("BTC", "ETH") else 105.50
+            calc_notional = CLOB_SAFE_BUMP_MAJORS_USD if base_asset in ("BTC", "ETH") else CLOB_SAFE_BUMP_USD
             eff_risk_cap = min(float(approved_risk_usd), hard_max_risk_usd) if ('approved_risk_usd' in locals() and approved_risk_usd > 0) else hard_max_risk_usd
             p_star = solve_optimal_pullback_entry(
                 direction=decision,
@@ -1909,7 +1902,7 @@ class RiskManager(BaseAgent):
             min_bump_threshold = float(getattr(config, "MIN_NOTIONAL_FLOOR_USD", 35.0) or 35.0)
             clean_sym_b = str(symbol or _extract_cand_field(ceo_decision, "symbol", "")).replace('/', '-').upper()
             base_coin_b = clean_sym_b.split('-')[0].strip()
-            target_bump_notional = 108.50 if base_coin_b in ("BTC", "ETH") else 105.50
+            target_bump_notional = CLOB_SAFE_BUMP_MAJORS_USD if base_coin_b in ("BTC", "ETH") else CLOB_SAFE_BUMP_USD
             is_trigger_bumped = False
             max_allowed_risk_budget = hard_max_risk_usd
 
@@ -2049,7 +2042,7 @@ class RiskManager(BaseAgent):
             final_leverage = max(1.0, float(int(safe_ceiling_leverage)))
         
         # Enforce Target Margin strictly (Variant A: margin is the anchor) (F-04 Fix: Protect $101 Nado Bump)
-        is_trigger_bumped = locals().get("is_trigger_bumped", False) or (abs(notional_usd - 101.0) < 1e-4)
+        is_trigger_bumped = locals().get("is_trigger_bumped", False) or (abs(notional_usd - CLOB_MIN_NOTIONAL_USD) < 1e-4)
 
         # When Nado Trigger Optimization is active ($101.00 bump to pass $100 exchange limit), or if notional can fit in usable_margin,
         # allow using usable_margin (up to max_margin_pct) rather than restricting to target_margin_usd,
@@ -2064,7 +2057,7 @@ class RiskManager(BaseAgent):
             required_bump_margin = notional_usd / final_leverage if final_leverage > 0 else notional_usd
             if (is_trigger_bumped or is_anti_bot_mr) and required_bump_margin <= usable_margin:
                 self.logger.info(
-                    f"[{self.name}] 🛡️ Preserving Nado Trigger Optimization ($101.00 notional): "
+                    f"[{self.name}] 🛡️ Preserving Nado Trigger Optimization (${CLOB_MIN_NOTIONAL_USD:.2f} notional): "
                     f"Required margin ${required_bump_margin:.2f} <= usable margin ${usable_margin:.2f} at {final_leverage}x."
                 )
             elif (is_trigger_bumped or is_anti_bot_mr) and (notional_usd >= 100.50) and (notional_usd / final_leverage <= usable_margin * 0.95):
@@ -2209,7 +2202,7 @@ class RiskManager(BaseAgent):
             msg = f"Calculated contracts ({contracts}) is below exchange minimum size ({min_size})."
             self.logger.warning(f"[{self.name}] 🚫 MIN_SIZE VETO: {msg}")
             return self._build_veto_result("MIN_SIZE", msg, trade_action)
-        elif notional_usd < 103.50:
+        elif notional_usd < CLOB_SAFE_BUMP_USD:
             NADO_SIZE_INCREMENTS = {
                 "LIT-USD": 1.0,
                 "SOL-USD": 0.1,
@@ -2230,12 +2223,12 @@ class RiskManager(BaseAgent):
             decimals = len(step_str.split(".")[1]) if "." in step_str else 0
             clean_sym_b = canonical_sym.replace('/', '-').upper()
             base_coin_b = clean_sym_b.split('-')[0].strip()
-            target_min_clob = 108.50 if base_coin_b in ("BTC", "ETH") else 105.50
+            target_min_clob = CLOB_SAFE_BUMP_MAJORS_USD if base_coin_b in ("BTC", "ETH") else CLOB_SAFE_BUMP_USD
             raw_bump_cntr = target_min_clob / execution_entry if execution_entry > 0 else 0.0
             bump_steps = math.ceil(round(raw_bump_cntr / effective_inc, 8))
             bump_contracts = round(bump_steps * effective_inc, min(decimals, 8))
             bump_notional = round(bump_contracts * execution_entry, 2)
-            if bump_notional < 102.00:
+            if bump_notional < CLOB_MIN_NOTIONAL_USD:
                 bump_steps += 1
                 bump_contracts = round(bump_steps * effective_inc, min(decimals, 8))
                 bump_notional = round(bump_contracts * execution_entry, 2)
@@ -2247,7 +2240,7 @@ class RiskManager(BaseAgent):
 
             can_safely_bump = (
                 notional_usd > 0
-                and bump_notional >= 101.0
+                and bump_notional >= CLOB_MIN_NOTIONAL_USD
                 and bump_notional <= max_notional_usd
                 and bump_margin <= (usable_margin * 1.05)
                 and bump_margin <= available_margin
@@ -2256,7 +2249,7 @@ class RiskManager(BaseAgent):
 
             if can_safely_bump:
                 self.logger.info(
-                    f"[{self.name}] ⚡ Stage 8: Safely bumped sub-notional from ${notional_usd:.2f} to ${bump_notional:.2f} >= $101.00 "
+                    f"[{self.name}] ⚡ Stage 8: Safely bumped sub-notional from ${notional_usd:.2f} to ${bump_notional:.2f} >= ${CLOB_MIN_NOTIONAL_USD:.2f} "
                     f"(Contracts: {bump_contracts}, Margin: ${bump_margin:.2f} <= ${usable_margin:.2f}, Risk: ${bump_risk:.2f} <= ${hard_max_risk_usd:.2f})."
                 )
                 contracts = bump_contracts
@@ -2297,7 +2290,7 @@ class RiskManager(BaseAgent):
                     )
                 else:
                     msg = (
-                        f"VETO: MIN_NOTIONAL_RISK_CAP_VETO (${notional_usd:.2f} < $101.00 exchange CLOB min_size). "
+                        f"VETO: MIN_NOTIONAL_RISK_CAP_VETO (${notional_usd:.2f} < ${CLOB_MIN_NOTIONAL_USD:.2f} exchange CLOB min_size). "
                         f"Calculated notional is below exchange minimum and cannot be safely bumped to ${target_min_clob:.2f} "
                         f"(bump risk ${bump_risk:.2f} vs cap ${hard_max_risk_usd:.2f}, margin ${bump_margin:.2f} vs usable ${usable_margin:.2f})."
                     )
@@ -2312,18 +2305,18 @@ class RiskManager(BaseAgent):
             self.logger.warning(f"[{self.name}] ❌ INSUFFICIENT MARGIN VETO: {msg}")
             return self._build_veto_result("INSUFFICIENT_BALANCE", msg, trade_action)
 
-        if notional_usd < 101.0:
-            msg = f"VETO: MIN_NOTIONAL (${notional_usd:.2f} < $101.00 exchange CLOB min_size). Refusing order."
+        if notional_usd < CLOB_MIN_NOTIONAL_USD:
+            msg = f"VETO: MIN_NOTIONAL (${notional_usd:.2f} < ${CLOB_MIN_NOTIONAL_USD:.2f} exchange CLOB min_size). Refusing order."
             self.logger.warning(f"[{self.name}] 🚫 MIN_NOTIONAL VETO: {msg}")
             return self._build_veto_result("MIN_NOTIONAL", msg, trade_action)
 
         # Post-Quantization Guard for Nado CLOB (Block 04):
         actual_notional = round(contracts * execution_entry, 2)
-        if actual_notional < 102.00 and (is_production_mode or raw_min_notional is not None):
+        if actual_notional < CLOB_MIN_NOTIONAL_USD and (is_production_mode or raw_min_notional is not None):
             bumped_contracts = round(contracts + effective_inc, min(decimals, 8))
             bumped_notional = round(bumped_contracts * execution_entry, 2)
             bumped_risk = round(bumped_contracts * effective_loss_per_contract, 2)
-            max_risk_allowed = 1.35 if trade_action == "REDUCE_SIZE" else max_allowed_risk_budget
+            max_risk_allowed = hard_max_risk_usd
             if bumped_risk > max_risk_allowed:
                 veto_tag = "REDUCE_SIZE_RISK_CAP_VETO" if trade_action == "REDUCE_SIZE" else "MIN_NOTIONAL"
                 msg = f"Post-quantization notional bump (${bumped_notional:.2f}) causes risk (${bumped_risk:.2f}) to exceed max cap (${max_risk_allowed:.2f})."
@@ -2413,10 +2406,10 @@ class RiskManager(BaseAgent):
 
         # ═══ Stage 8 Final Verification: Enforce Minimum Viable Floor ($40.00) ═══
         notional_usd = round(contracts * execution_entry, 2)
-        if notional_usd < 101.0:
+        if notional_usd < CLOB_MIN_NOTIONAL_USD:
             msg = (
-                f"VETO: MIN_NOTIONAL (${notional_usd:.2f} < $101.00 exchange CLOB min_size). "
-                f"Final verified notional is below exchange minimum notional floor ($101.00)."
+                f"VETO: MIN_NOTIONAL (${notional_usd:.2f} < ${CLOB_MIN_NOTIONAL_USD:.2f} exchange CLOB min_size). "
+                f"Final verified notional is below exchange minimum notional floor (${CLOB_MIN_NOTIONAL_USD:.2f})."
             )
             self.logger.warning(f"[{self.name}] 🚫 MIN_NOTIONAL VETO: {msg}")
             return self._build_veto_result("MIN_NOTIONAL", msg, trade_action)

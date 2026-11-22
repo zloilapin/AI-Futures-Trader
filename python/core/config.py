@@ -46,11 +46,23 @@ class Settings(BaseSettings):
     )
     MIN_NOTIONAL_FLOOR_USD: float = Field(
         default=35.0,
-        description="Minimum order notional in USD before auto-bumping to exchange CLOB min_size ($104.00). Orders below this are vetoed as micro-dust."
+        description="Minimum order notional in USD before auto-bumping to exchange CLOB min_size ($101.00-$105.50). Orders below this are vetoed as micro-dust."
     )
     MIN_NOTIONAL_MAX_BUMP_RISK_PCT: float = Field(
         default=0.038,
-        description="Maximum risk as fraction of deposit allowed when bumping small notional to exchange CLOB min_size ($104.00). Defaults to 3.8% (allowing standard SL on small deposits)."
+        description="Maximum risk as fraction of deposit allowed when bumping small notional to exchange CLOB min_size. Defaults to 3.8% (allowing standard SL on small deposits)."
+    )
+    CLOB_MIN_NOTIONAL_USD: float = Field(
+        default=101.0,
+        description="Absolute exchange minimum CLOB notional in USD"
+    )
+    CLOB_SAFE_BUMP_USD: float = Field(
+        default=105.50,
+        description="Safe notional bump target for standard altcoins"
+    )
+    CLOB_SAFE_BUMP_MAJORS_USD: float = Field(
+        default=108.50,
+        description="Safe notional bump target for high-value majors (BTC, ETH)"
     )
     USE_EXTERNAL_TUNED_PARAMS: bool = Field(default=False)
     BAYESIAN_MIN_TRADES_FOR_RECALIBRATION: int = Field(default=500, ge=20)
@@ -161,6 +173,14 @@ except Exception as e:
     # Fallback for when we're just parsing AST or initializing docs without .env
     config = Settings(_env_file=None)
 
+# ═════════════════════════════════════════════════════════════════════════════
+# ⚡ Global SSOT Constants: Exchange Notional & Macro Leader Exemptions
+# ═════════════════════════════════════════════════════════════════════════════
+CLOB_MIN_NOTIONAL_USD: float = 101.0
+CLOB_SAFE_BUMP_USD: float = 105.50
+CLOB_SAFE_BUMP_MAJORS_USD: float = 108.50
+MACRO_LEADER_EXEMPT_ASSETS: Tuple[str, ...] = ("BTC", "ETH", "XAUT", "PAXG", "QQQ")
+
 
 # ═════════════════════════════════════════════════════════════════════════════
 # ⚡ Bayesian Tuned Hyperparameters Loader with Hot-Reload and Invariant Schema Bounds
@@ -190,7 +210,7 @@ PARAMETER_INVARIANTS: Dict[str, Dict[str, Any]] = {
     },
     "chop_range_threshold": {"bounds": (50.0, 72.0), "default": 59.0, "type": float},
     "anti_chop_bb_max": {"bounds": (68.0, 90.0), "default": 89.0, "type": float},
-    "min_reduce_size_conv": {"bounds": (60.0, 75.0), "default": 71.0, "type": float},
+    "min_reduce_size_conv": {"bounds": (62.0, 75.0), "default": 71.0, "type": float},
     "trailing_atr_mult": {"bounds": (1.50, 3.00), "default": 2.00, "type": float},
     "min_kelly_mult": {"bounds": (0.50, 1.00), "default": 1.00, "type": float},
 }

@@ -324,7 +324,7 @@ def apply_breakout_penalty_override(
 class CEOEscalationPatch:
     # Пороги прямого доверия Primary CEO (qwen-plus / qwen-2.5-72b) без вызова 8B-арбитра
     DIRECT_ENTER_MIN_CONF: float = 75.0
-    DIRECT_ENTER_MIN_QUAL: float = 70.0   # Было 80.0 — из-за этого сливались сделки с Qual=75% (#35, #42, #45)
+    DIRECT_ENTER_MIN_QUAL: float = 73.0   # Synced with entry_quality >= 73.0 for ENTER action
     DIRECT_REDUCE_MIN_CONF: float = 75.0
     DIRECT_REDUCE_MIN_QUAL: float = 62.0
     SMART_CUTOFF_MIN_QUAL: float = 62.0

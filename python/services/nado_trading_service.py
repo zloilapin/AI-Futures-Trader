@@ -929,26 +929,25 @@ class NadoTradingService(BaseTradingService):
                 price_x18 = ((price_x18 + price_increment - 1) // price_increment) * price_increment
             final_limit_price = float(Decimal(price_x18) / Decimal(10**18))
             
-            # CLOB Pre-dispatch Verification: abs(amount) * order_limit_price >= $102.00 (Block 04)
+            # CLOB Pre-dispatch Verification: abs(amount) * order_limit_price >= CLOB_MIN_NOTIONAL_USD ($101.00)
+            from core.config import CLOB_MIN_NOTIONAL_USD
             order_limit_price = final_limit_price
             current_order_contracts = float(Decimal(abs_amount_x18) / Decimal(10**18))
-            if order_limit_price > 0 and (current_order_contracts * order_limit_price) < 102.0:
+            if order_limit_price > 0 and (current_order_contracts * order_limit_price) < CLOB_MIN_NOTIONAL_USD:
                 size_inc_float = float(Decimal(size_increment) / Decimal(10**18))
                 if size_inc_float > 0 and (notional_usd >= 95.0 or (current_order_contracts * order_limit_price) >= 35.0):
-                    needed_contracts = math.ceil(102.0 / order_limit_price / size_inc_float) * size_inc_float
+                    needed_contracts = math.ceil(CLOB_MIN_NOTIONAL_USD / order_limit_price / size_inc_float) * size_inc_float
                     abs_amount_x18 = int(Decimal(str(round(needed_contracts, 8))) * Decimal(10**18))
                     abs_amount_x18 = (abs_amount_x18 // size_increment) * size_increment
                     amount_x18 = abs_amount_x18 if amount_x18 >= 0 else -abs_amount_x18
                     if needed_contracts > current_order_contracts:
                         taker_fee_val = float(taker_fee_pct or 0.0005)
                         bumped_risk = needed_contracts * abs(entry_price - float(sl_price)) + needed_contracts * (entry_price + float(sl_price)) * taker_fee_val
-                        eff_hard_max = float(kwargs.get("hard_max_risk_usd") or kwargs.get("max_risk_usd") or 0.0)
+                        raw_hard_max = kwargs.get("hard_max_risk_usd") or kwargs.get("max_risk_usd")
+                        eff_hard_max = float(raw_hard_max) if raw_hard_max else float(approved_risk_usd)
                         if eff_hard_max <= 0:
                             tot_bal = float(getattr(self, "total_balance", 0.0) or 0.0)
-                            if tot_bal > 0:
-                                eff_hard_max = min(0.0215 * tot_bal, 2.00)
-                            else:
-                                eff_hard_max = max(float(approved_risk_usd), 2.00)
+                            eff_hard_max = min(0.0215 * tot_bal, 2.00) if tot_bal > 0 else float(approved_risk_usd)
 
                         if bumped_risk > eff_hard_max:
                             logger.error(
@@ -966,14 +965,14 @@ class NadoTradingService(BaseTradingService):
                         new_approved_risk = min(eff_hard_max, max(float(approved_risk_usd), bumped_risk))
                         logger.info(
                             f"[NadoTradingService] ⚡ Predispatch CLOB adjustment: Adjusted order amount from {current_order_contracts} to {needed_contracts} "
-                            f"contracts (limit notional ${needed_contracts * order_limit_price:.2f} >= $102.00) to guarantee passing Nado DEX min_size. "
+                            f"contracts (limit notional ${needed_contracts * order_limit_price:.2f} >= ${CLOB_MIN_NOTIONAL_USD:.2f}) to guarantee passing Nado DEX min_size. "
                             f"Synchronized approved_risk_usd: ${float(approved_risk_usd):.2f} -> ${new_approved_risk:.2f}."
                         )
                         approved_risk_usd = new_approved_risk
                     else:
                         logger.info(
                             f"[NadoTradingService] ⚡ Predispatch CLOB adjustment: Adjusted order amount from {current_order_contracts} to {needed_contracts} "
-                            f"contracts (limit notional ${needed_contracts * order_limit_price:.2f} >= $102.00) to guarantee passing Nado DEX min_size."
+                            f"contracts (limit notional ${needed_contracts * order_limit_price:.2f} >= ${CLOB_MIN_NOTIONAL_USD:.2f}) to guarantee passing Nado DEX min_size."
                         )
             
             if amount_x18 == 0:

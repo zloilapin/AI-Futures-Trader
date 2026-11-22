@@ -1,5 +1,6 @@
 from typing import Dict, Any, List, Tuple, Optional
 from dataclasses import dataclass
+from core.config import MACRO_LEADER_EXEMPT_ASSETS
 
 @dataclass
 class StrategyProfile:
@@ -404,7 +405,7 @@ class StrategyRouter:
         base_sym = symbol.split("-")[0].upper()
         both_leaders_bearish = False
         both_leaders_bullish = False
-        if base_sym not in ("BTC", "ETH", "XAUT", "PAXG", "QQQ") and isinstance(macro_cache, dict):
+        if base_sym not in MACRO_LEADER_EXEMPT_ASSETS and isinstance(macro_cache, dict):
             btc_macro = macro_cache.get("BTC-USD") or {}
             eth_macro = macro_cache.get("ETH-USD") or {}
             btc_mtf = btc_macro.get("multi_timeframe") or {}

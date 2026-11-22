@@ -7,7 +7,13 @@ from dataclasses import dataclass
 from typing import Dict, Any, List, Tuple, Optional
 
 from core.utils import get_msk_status, _escape_md
-from core.config import config
+from core.config import (
+    config,
+    CLOB_MIN_NOTIONAL_USD,
+    CLOB_SAFE_BUMP_USD,
+    CLOB_SAFE_BUMP_MAJORS_USD,
+    MACRO_LEADER_EXEMPT_ASSETS,
+)
 from core.diagnostics import tracker
 from core.strategy_router import StrategyRouter, StrategyProfile
 from core.models import FinalTradeDecision, FinalRiskDecision, ExecutionResult
@@ -325,7 +331,7 @@ class TradingPipeline:
 
         base_sym = symbol.split("-")[0].upper()
         # Исключение для самих лидеров и некоррелированного золота/TradFi
-        if base_sym in ("BTC", "ETH", "XAUT", "PAXG", "QQQ"):
+        if base_sym in MACRO_LEADER_EXEMPT_ASSETS:
             return True, "Leader or non-correlated asset"
 
         direction = candidate_direction.upper()
@@ -2765,13 +2771,13 @@ class TradingPipeline:
             tentative_tp = current_price + tentative_tp_dist if decision == "LONG" else current_price - tentative_tp_dist
 
             base_sym_cand = symbol.split("-")[0].upper()
-            calc_notional_cand = 108.50 if base_sym_cand in ("BTC", "ETH") else 105.50
+            calc_notional_cand = CLOB_SAFE_BUMP_MAJORS_USD if base_sym_cand in ("BTC", "ETH") else CLOB_SAFE_BUMP_USD
             
             # Authoritative dollar risk cap
             portfolio_data = getattr(self, "_last_portfolio_data", {}) or {}
             tot_equity = float(portfolio_data.get("total_usd") or portfolio_data.get("total_balance") or getattr(config, "STARTING_BALANCE", 85.0) or 85.0)
             is_reduce_size = (str(strategy_mode).upper() == "REDUCE_SIZE" or "REDUCE_SIZE" in str(cand_reason).upper())
-            real_max_risk_usd = 1.35 if is_reduce_size else min(0.0215 * tot_equity, 2.00)
+            real_max_risk_usd = min(0.0150 * tot_equity, 1.35) if is_reduce_size else min(0.0215 * tot_equity, 2.00)
 
             p_star = solve_optimal_pullback_entry(
                 direction=decision,
