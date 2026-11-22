@@ -299,3 +299,103 @@ async def test_open_position_pre_dispatch_risk_breach_returns_bool_false():
     assert service.last_execution_details["reason"] == "PRE_DISPATCH_RISK_BREACH"
     assert "bumped_risk_usd" in service.last_execution_details
     assert "hard_max_risk_usd" in service.last_execution_details
+
+
+@pytest.mark.asyncio
+async def test_risk_manager_watchlist_retest_reduce_size_min_conviction_sync():
+    """
+    Verifies that WATCHLIST_RETEST with REDUCE_SIZE and conviction=67 in BALANCED profile
+    (min_conviction=70) passes Stage 1 of RiskManager without LOW_CONFIDENCE veto.
+    Conversely, regular REGULAR_SCAN with conviction=67 in BALANCED profile is strictly
+    vetoed with LOW_CONFIDENCE.
+    """
+    mock_logger = MagicMock()
+    mock_llm = MagicMock()
+    rm = RiskManager(logger=mock_logger, llm_client=mock_llm)
+
+    # 1. WATCHLIST_RETEST with REDUCE_SIZE, conviction=67
+    retest_decision = {
+        "symbol": "ETH-USD",
+        "decision": "LONG",
+        "conviction": 67,
+        "trade_action": "REDUCE_SIZE",
+        "entry_trigger_type": "WATCHLIST_RETEST",
+        "is_pullback_retest": True,
+        "directional_confidence": 78,
+        "entry_quality": 75,
+        "conviction_for_risk": 78
+    }
+    portfolio = {
+        "total_usd": 1000.0,
+        "total_balance": 1000.0,
+        "available_margin": 1000.0,
+        "daily_drawdown_pct": 0.0,
+        "win_count": 10,
+        "loss_count": 10,
+        "recent_streak": []
+    }
+    market_data_retest = {
+        "symbol": "ETH-USD",
+        "entry_trigger_type": "WATCHLIST_RETEST",
+        "is_pullback_retest": True,
+        "price_data": {
+            "current_price": 2000.0,
+            "ohlcv_1h": [{"volume": 100} for _ in range(15)]
+        },
+        "indicators": {
+            "atr_14": 50.0,
+            "ema_20": 1980.0,
+            "swing_low_15m": 1970.0,
+            "swing_high_15m": 2050.0
+        },
+        "volatility_metrics": {
+            "atr_1h_pct": 2.0
+        },
+        "order_book_data": {
+            "spread_pct": 0.001
+        },
+        "derivatives_data": {
+            "taker_fee_pct": 0.0005,
+            "funding_rate": 0.0001,
+            "min_notional": 100.0
+        }
+    }
+
+    verdict_retest = await rm.analyze(
+        ceo_decision=retest_decision,
+        portfolio_data=portfolio,
+        market_data=market_data_retest,
+        effective_profile="BALANCED",
+        strategy_mode="DEFAULT",
+        macro_regime="TRENDING"
+    )
+
+    # Retest MUST pass Stage 1 (must NOT be rejected with LOW_CONFIDENCE)
+    assert verdict_retest.get("veto_category") != "LOW_CONFIDENCE"
+    assert "below profile threshold" not in verdict_retest.get("reasoning", "")
+
+    # 2. Regular scan with conviction=67 (should be strictly vetoed by LOW_CONFIDENCE)
+    regular_decision = {
+        "symbol": "ETH-USD",
+        "decision": "LONG",
+        "conviction": 67,
+        "trade_action": "ENTER",
+        "entry_trigger_type": "REGULAR_SCAN",
+        "is_pullback_retest": False
+    }
+    market_data_regular = dict(market_data_retest)
+    market_data_regular["entry_trigger_type"] = "REGULAR_SCAN"
+    market_data_regular["is_pullback_retest"] = False
+
+    verdict_regular = await rm.analyze(
+        ceo_decision=regular_decision,
+        portfolio_data=portfolio,
+        market_data=market_data_regular,
+        effective_profile="BALANCED",
+        strategy_mode="DEFAULT",
+        macro_regime="TRENDING"
+    )
+
+    assert verdict_regular["approved"] is False
+    assert verdict_regular.get("veto_category") == "LOW_CONFIDENCE"
+    assert "below profile threshold 70" in verdict_regular.get("reasoning", "")

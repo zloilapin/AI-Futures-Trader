@@ -845,8 +845,22 @@ class RiskManager(BaseAgent):
             return self._build_veto_result("WAIT_FOR_PULLBACK", msg, "WAIT_FOR_PULLBACK")
         elif decision not in ["LONG", "SHORT"]:
             return self._build_veto_result("NO_SIGNAL", f"Decision is {decision}", "HOLD")
-        elif conviction < min_conviction:
-            return self._build_veto_result("LOW_CONFIDENCE", f"Conviction {conviction} is below profile threshold {min_conviction}", trade_action)
+        else:
+            is_retest = bool(
+                _extract_cand_field(ceo_decision, "entry_trigger_type") == "WATCHLIST_RETEST"
+                or _extract_cand_field(ceo_decision, "is_pullback_retest")
+                or (market_data.get("is_pullback_retest") if market_data else False)
+                or (market_data.get("entry_trigger_type") == "WATCHLIST_RETEST" if market_data else False)
+            )
+            if is_retest and trade_action == "REDUCE_SIZE":
+                from core.config import get_tuned_param
+                effective_min_conv = min(min_conviction, max(62, int(get_tuned_param("min_reduce_size_conv", 71.0) - 6.0)))
+                min_conviction = effective_min_conv
+            else:
+                effective_min_conv = min_conviction
+
+            if conviction < effective_min_conv:
+                return self._build_veto_result("LOW_CONFIDENCE", f"Conviction {conviction} is below profile threshold {effective_min_conv}", trade_action)
 
         # Gate 1.5: Macro Regime Integrity Veto (Fail-Closed Independent Risk Layer)
         # If macro regime is unconfirmed, corrupt, or telemetry is lost (UNKNOWN or DATA_INSUFFICIENT),
@@ -1299,8 +1313,10 @@ class RiskManager(BaseAgent):
             has_structure = (decision == "SHORT" and swing_high_15m > 0) or (decision == "LONG" and swing_low_15m > 0)
             if has_structure:
                 is_retest = bool(
-                    _extract_cand_field(ceo_decision, "is_pullback_retest")
+                    _extract_cand_field(ceo_decision, "entry_trigger_type") == "WATCHLIST_RETEST"
+                    or _extract_cand_field(ceo_decision, "is_pullback_retest")
                     or (market_data.get("is_pullback_retest") if market_data else False)
+                    or (market_data.get("entry_trigger_type") == "WATCHLIST_RETEST" if market_data else False)
                     or "RETEST" in str(_extract_cand_field(ceo_decision, "reasoning_en", "")).upper()
                     or "RETEST" in str(_extract_cand_field(ceo_decision, "reasoning", "")).upper()
                 )
@@ -1763,8 +1779,10 @@ class RiskManager(BaseAgent):
             cand_eq = float(_extract_cand_field(ceo_decision, "entry_quality", conviction) or conviction)
             has_explicit_conv_risk = _extract_cand_field(ceo_decision, "conviction_for_risk") is not None
             is_retest = bool(
-                _extract_cand_field(ceo_decision, "is_pullback_retest")
+                _extract_cand_field(ceo_decision, "entry_trigger_type") == "WATCHLIST_RETEST"
+                or _extract_cand_field(ceo_decision, "is_pullback_retest")
                 or (market_data.get("is_pullback_retest") if market_data else False)
+                or (market_data.get("entry_trigger_type") == "WATCHLIST_RETEST" if market_data else False)
                 or "RETEST" in str(_extract_cand_field(ceo_decision, "reasoning_en", "")).upper()
                 or "RETEST" in str(_extract_cand_field(ceo_decision, "reasoning", "")).upper()
             )
