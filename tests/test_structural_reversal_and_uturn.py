@@ -518,8 +518,8 @@ async def test_watchlist_individual_symbol_choch_invalidation():
             "invalidation_price": 890.0,
             "signal_price": 840.0,
             "created_at": time.time(),
-            "expires_at": time.time() + 2700,
-            "ttl_seconds": 2700
+            "expires_at": time.time() + 5400,
+            "ttl_seconds": 5400
         }
     }
 

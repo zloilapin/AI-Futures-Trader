@@ -324,8 +324,8 @@ class TradingPipeline:
             return False, "Макро-режим RANGE_CHOPPY (флэт): Uplift до AGGRESSIVE заблокирован"
 
         base_sym = symbol.split("-")[0].upper()
-        # Исключение для самих лидеров и некоррелированного золота
-        if base_sym in ("BTC", "ETH", "XAUT", "PAXG"):
+        # Исключение для самих лидеров и некоррелированного золота/TradFi
+        if base_sym in ("BTC", "ETH", "XAUT", "PAXG", "QQQ"):
             return True, "Leader or non-correlated asset"
 
         direction = candidate_direction.upper()
@@ -395,6 +395,17 @@ class TradingPipeline:
             candidate_sem = getattr(self, "_candidate_semaphore", None) or asyncio.Semaphore(3)
 
         async with candidate_sem:
+            is_retest = bool(retest_symbol and symbol == retest_symbol)
+            retest_failure_logged = False
+
+            def log_retest_failure(reason: str):
+                nonlocal retest_failure_logged
+                if is_retest and not retest_failure_logged:
+                    retest_failure_logged = True
+                    msg = f"[PullbackWatchlist] 🛑 Retest failed for {symbol} ({retest_direction or 'RETEST'}): {reason}"
+                    self.services.logger.warning(msg)
+                    print(f"🛑 [Pullback Watchlist Retest Failed] {symbol}: {reason}")
+
             # Risk-Free Slot Check: allow up to 4 total if 1+ in BE, but never more than 3 with active risk
             cur_pos_dict = self.services.trading_service.active_positions
             cur_pos_list = list(cur_pos_dict.values()) if isinstance(cur_pos_dict, dict) else (cur_pos_dict or [])
@@ -407,6 +418,7 @@ class TradingPipeline:
                 msg = f"⏸️ Достигнут лимит позиций ({len(cur_pos_list)}/{cur_max_total}, с риском: {len(cur_risk_pos)}/{cur_max_risk}). Пропуск новых активов."
                 print(msg)
                 self.services.logger.info(f"[System_Core] {msg}")
+                log_retest_failure(msg)
                 return False
 
             try:
@@ -442,9 +454,9 @@ class TradingPipeline:
                         rejection_tag="SAME_SYMBOL_ACTIVE_VETO",
                         rejection_reason=msg
                     )
+                    log_retest_failure(f"SAME_SYMBOL_ACTIVE_VETO: {msg}")
                     return False
 
-                is_retest = (symbol == retest_symbol)
                 print(f"\n🔍 ПОЛНЫЙ АНАЛИЗ (15m, 1H, 4H) NADO DEX: {symbol}" + (" [PULLBACK_RETEST]" if is_retest else ""))
                 tracker.record_scan()
 
@@ -494,6 +506,7 @@ class TradingPipeline:
                     print(f"❌ Ошибка загрузки данных для {symbol}: {e}. Пропускаем.")
                     scan_summaries.append({"symbol": symbol, "status": "⏭ Пропуск", "reason": str(e)})
                     tracker.record_rejection("FETCH_ERROR")
+                    log_retest_failure(f"FetchError: {e}")
                     return False
 
                 # 2.1 DATA QUALITY GUARD (Strict Deterministic VETO)
@@ -519,6 +532,7 @@ class TradingPipeline:
                         rejection_reason=dq_reason,
                         market_data=market_data
                     )
+                    log_retest_failure(f"DataQualityGuard: {dq_reason}")
                     return False
 
                 current_price = market_data.get("price_data", {}).get("current_price", 0)
@@ -546,6 +560,7 @@ class TradingPipeline:
                         rejection_reason=scanner_reason,
                         market_data=market_data
                     )
+                    log_retest_failure(f"ScannerAgent: {scanner_reason}")
                     return False
 
                 # СТАДИЯ 3: СИНДИКАТ АНАЛИТИКОВ
@@ -567,11 +582,13 @@ class TradingPipeline:
                     if isinstance(report, dict):
                         if report.get("signal") == "ERROR":
                             self.services.logger.error(f"[Stage 3] Агент {agent.name} вернул статус ERROR. Данные недоступны.")
+                            log_retest_failure(f"AnalystSyndicate: Agent {agent.name} returned ERROR")
                             return False
                         report["agent_name"] = agent.name
                         valid_reports.append(report)
                     else:
                         self.services.logger.error(f"[Stage 3] Агент {agent.name} вернул некорректный ответ.")
+                        log_retest_failure(f"AnalystSyndicate: Agent {agent.name} returned invalid format")
                         return False
 
                 if len(valid_reports) < 3:
@@ -606,6 +623,7 @@ class TradingPipeline:
                         analyst_reports=valid_reports,
                         market_data=market_data
                     )
+                    log_retest_failure(f"AnalystSyndicate: Insufficient valid analysts ({len(valid_reports)}/5)")
                     return False
 
                 # --- STRATEGY ROUTER ---
@@ -650,6 +668,7 @@ class TradingPipeline:
                                     analyst_reports=valid_reports,
                                     market_data=market_data
                                 )
+                                log_retest_failure(f"Already active in positions: {sym_base}")
                                 return False
 
                     # Pre-Debate Directional Cluster Cap Gate (Save 100% LLM tokens when direction slot is full)
@@ -719,6 +738,7 @@ class TradingPipeline:
                                 analyst_reports=valid_reports,
                                 market_data=market_data
                             )
+                            log_retest_failure(f"DirectionalClusterCap: {q_reason} ({same_dir_open}/{effective_dir_total} {target_dir})")
                             return False
 
                 if not has_directional_signal:
@@ -781,6 +801,7 @@ class TradingPipeline:
                         analyst_reports=valid_reports,
                         market_data=market_data
                     )
+                    log_retest_failure(f"StrategyRouter: {strategy_profile.reasoning}")
                     return False
 
                 # PRE-DEBATE RISK VIABILITY CHECK (Saves ~40k tokens/cycle if trade mathematically cannot pass Risk Manager)
@@ -813,6 +834,7 @@ class TradingPipeline:
                         analyst_reports=valid_reports,
                         market_data=market_data
                     )
+                    log_retest_failure(f"PreDebateRiskViability: {viability_reason}")
                     return False
 
                 # Candle-Debate Deduplication Gate
@@ -827,7 +849,89 @@ class TradingPipeline:
                     msg = f"⏸️ [Candle Debate Lock] {symbol} уже получил вердикт HOLD в текущей 15m свече (bucket {current_candle_bucket}). Дебаты пропущены (экономия токенов 100%)."
                     print(msg)
                     self.services.logger.info(f"[Stage 4] {msg}")
+                    log_retest_failure("CandleDebateLock: HOLD in current 15m candle")
                     return False
+
+                # PRE-DEBATE PULLBACK GATE (Saves 70-80% LLM tokens)
+                # If trend & structure are confirmed by StrategyRouter, but price is detached from 20 EMA (> 0.5 * ATR_15m),
+                # do not launch Stage 4 Bull/Bear/CEO debates!
+                # Route candidate directly to PullbackWatchlist for free (0 tokens).
+                # Debates will be invoked only when price enters the value zone (20 EMA ± 0.25 * ATR_15m).
+                indicators_dict = market_data.get("indicators", {}) or {}
+                price_data_dict = market_data.get("price_data", {}) or {}
+                curr_px = float(price_data_dict.get("current_price") or indicators_dict.get("current_price") or current_price or 0.0)
+                ema_20_gate = float(indicators_dict.get("ema_20") or indicators_dict.get("ema_20_15m") or 0.0)
+                atr_14_gate = float(indicators_dict.get("atr_14") or indicators_dict.get("atr_15m") or 0.0)
+                target_dir_gate = str(strategy_profile.direction_bias or "").upper()
+                is_anti_bot_gate = bool(getattr(config, "ANTI_BOT_MODE", False) or strategy_mode == "MEAN_REVERSION")
+
+                if (
+                    not is_retest
+                    and not is_anti_bot_gate
+                    and str(detected_regime).upper() not in ["RANGE_CHOPPY", "CHOP"]
+                    and target_dir_gate in ["LONG", "SHORT"]
+                    and ema_20_gate > 0
+                    and atr_14_gate > 0
+                ):
+                    extension_threshold = 0.50 * atr_14_gate
+                    is_extended = False
+                    if target_dir_gate == "LONG" and (curr_px - ema_20_gate) > extension_threshold:
+                        is_extended = True
+                    elif target_dir_gate == "SHORT" and (ema_20_gate - curr_px) > extension_threshold:
+                        is_extended = True
+
+                    if is_extended:
+                        dist_to_ema = abs(curr_px - ema_20_gate)
+                        gate_reason = (
+                            f"Pre-Debate Pullback Gate: {symbol} ({target_dir_gate}) оторван от 20 EMA "
+                            f"(дистанция ${dist_to_ema:,.2f} > 0.5*ATR ${extension_threshold:,.2f}). "
+                            f"Текущая ${curr_px:,.2f}, 20 EMA ${ema_20_gate:,.2f}."
+                        )
+                        print(f"⏸️ [Pre-Debate Gate] {gate_reason} Дебаты пропущены -> отправлен в Watchlist (0 токенов).")
+                        self.services.logger.info(f"[PreDebatePullbackGate] {gate_reason}. Routing to PullbackWatchlist (0 LLM tokens).")
+
+                        self.register_pullback_candidate(
+                            symbol=symbol,
+                            decision=target_dir_gate,
+                            current_price=curr_px,
+                            directional_conf=75,
+                            conviction=75,
+                            strategy_mode="TREND_FOLLOWING",
+                            market_data=market_data,
+                            ceo_verdict={"reasoning": gate_reason},
+                            strategy_profile=strategy_profile,
+                            target_pullback_price=ema_20_gate,
+                            reason=gate_reason
+                        )
+
+                        scanner_status = "⚠️ ЗАБЛОКИРОВАН СКАНЕРОМ" if scanner_blocked else "✅ OK"
+                        scan_summaries.append({
+                            "symbol": symbol,
+                            "decision": "HOLD",
+                            "conviction": 0,
+                            "scanner_status": scanner_status,
+                            "scanner_reason": None if not scanner_blocked else scanner_reason,
+                            "risk_approved": False,
+                            "risk_reason": gate_reason,
+                            "ceo_reasoning": "Pre-Debate Gate: Extended from 20 EMA, waiting for pullback",
+                            "status": "⏳ ОЖИДАНИЕ ОТКАТА"
+                        })
+                        tracker.record_rejection("PRE_DEBATE_PULLBACK_GATE")
+                        self._record_candidate_snapshot(
+                            candidate_id=candidate_id,
+                            symbol=symbol,
+                            cycle_number=cycle_number,
+                            macro_regime=detected_regime,
+                            profile=profile,
+                            stage="PRE_DEBATE_PULLBACK_GATE",
+                            final_action="REJECTED",
+                            rejection_tag="PRE_DEBATE_PULLBACK_GATE",
+                            rejection_reason=gate_reason,
+                            strategy_profile=strategy_profile,
+                            analyst_reports=valid_reports,
+                            market_data=market_data
+                        )
+                        return False
 
                 # СТАДИЯ 4: MULTI-AGENT DEBATE & CEO JUDGEMENT
                 self.services.logger.info(f"[Stage 4] Bull and Bear agents debating on {symbol}...")
@@ -1168,6 +1272,7 @@ class TradingPipeline:
                         market_data=market_data,
                         min_conviction=min_conv
                     )
+                    log_retest_failure(f"DeterministicGuard: {final_trade_decision.guard_reason} ({final_trade_decision.rejection_tag})")
                     return False
 
                 # СТАДИЯ 5: РИСК-МЕНЕДЖМЕНТ И АТОМАРНОЕ ИСПОЛНЕНИЕ
@@ -1184,6 +1289,7 @@ class TradingPipeline:
                         msg = f"⏸️ Достигнут лимит позиций ({len(cur_pos_list)}/{cur_max_total}, с риском: {len(cur_risk_pos)}/{cur_max_risk}). Вход {symbol} отменен."
                         print(msg)
                         self.services.logger.info(f"[System_Core] {msg}")
+                        log_retest_failure(f"AtomicPositionLimit: {msg}")
                         return False
 
                     # 1.1. Атомарная проверка дублирующей позиции по тому же активу (Same-Symbol Duplicate Guard)
@@ -1223,6 +1329,7 @@ class TradingPipeline:
                                 market_data=market_data,
                                 min_conviction=min_conv
                             )
+                            log_retest_failure(f"AtomicSameSymbolDuplicate: {msg}")
                             return False
 
                     # 2. Атомарная проверка направленного Cluster Cap
@@ -1241,16 +1348,20 @@ class TradingPipeline:
                                     continue
                                 seen_bases.add(dedup_key)
                                 p_dir = str(p.get("direction", p.get("side", ""))).upper()
-                                if (target_dir == "LONG" and ("LONG" in p_dir or "BUY" in p_dir)) or                                    (target_dir == "SHORT" and ("SHORT" in p_dir or "SELL" in p_dir)):
+                                if (target_dir == "LONG" and ("LONG" in p_dir or "BUY" in p_dir)) or \
+                                   (target_dir == "SHORT" and ("SHORT" in p_dir or "SELL" in p_dir)):
                                     same_dir_open += 1
                                     if not is_risk_free_position(p):
                                         same_dir_risk += 1
-                        max_dir_risk = 2
-                        max_dir_total = 3 if (same_dir_open > same_dir_risk) else 2
+                        from core.directional_quarantine import directional_quarantine
+                        eff_dir_cap, cap_reason = directional_quarantine.get_effective_directional_cap(target_dir, base_cap=2)
+                        max_dir_risk = eff_dir_cap
+                        max_dir_total = (eff_dir_cap + 1) if (same_dir_open > same_dir_risk and eff_dir_cap > 0) else eff_dir_cap
                         if same_dir_open >= max_dir_total or same_dir_risk >= max_dir_risk:
-                            msg = f"⏸️ Отмена входа {symbol}: лимит позиций {target_dir} ({same_dir_open}/{max_dir_total}) заполнен."
+                            msg = f"⏸️ Отмена входа {symbol}: лимит позиций {target_dir} ({same_dir_open}/{max_dir_total}, risk: {same_dir_risk}/{max_dir_risk}, {cap_reason}) заполнен."
                             print(msg)
                             self.services.logger.info(f"[System_Core] {msg}")
+                            log_retest_failure(f"AtomicDirectionalClusterCap: {msg}")
                             return False
 
                     self.services.logger.info(f"[Stage 5] Risk Manager (Macro Profile: {profile}, Candidate Profile: {effective_asset_profile}, Regime: {detected_regime}) проверяет параметры сделки для {symbol}...")
@@ -1325,6 +1436,7 @@ class TradingPipeline:
                                 market_data=market_data,
                                 min_conviction=min_conv
                             )
+                            log_retest_failure(f"PriceDriftGuard: {drift_msg}")
                             return False
 
                         # Apply re-anchored entry, TP, and SL
@@ -1375,7 +1487,8 @@ class TradingPipeline:
                                 bb_pos_pct=float(market_data.get("indicators", {}).get("bb_position_pct", market_data.get("indicators", {}).get("bb_position", 50.0)) or 50.0),
                                 macro_range_score=float(macro_cache.get("regime_verdict", {}).get("range_score", 0.0) or 0.0) if 'macro_cache' in locals() and isinstance(macro_cache, dict) else 0.0,
                                 use_software_tpsl=bool(risk_verdict.get("use_software_tpsl") or risk_verdict.get("is_software_tpsl", False)),
-                                software_sl_tp_only=bool(risk_verdict.get("software_sl_tp_only") or risk_verdict.get("is_software_tpsl", False))
+                                software_sl_tp_only=bool(risk_verdict.get("software_sl_tp_only") or risk_verdict.get("is_software_tpsl", False)),
+                                hard_max_risk_usd=float(risk_verdict.get("hard_max_risk_usd") or 0.0)
                             )
                         except Exception as e:
                             self.services.logger.error(f"[Stage 5] Unexpected error placing order on exchange for {symbol}: {e}", exc_info=True)
@@ -1578,6 +1691,7 @@ class TradingPipeline:
                         self.services.logger.log_decision("RiskManager", f"🛡️ Status: VETOED BY RISK MANAGER ({risk_verdict.get('reasoning')})", level="warning")
                         veto_cat = risk_verdict.get("veto_category") or "RISK_VETO"
                         tracker.record_rejection(veto_cat)
+                        log_retest_failure(f"RiskManager: {veto_cat} ({risk_verdict.get('reasoning')})")
 
                         # Register in Pullback Watchlist if Risk Manager routed to WAIT_FOR_PULLBACK
                         # (e.g. DISTANCE_TO_STRUCTURE_VETO or POOR_RISK_REWARD)
@@ -1762,6 +1876,12 @@ class TradingPipeline:
                 self.services.logger.info(f"[System_Core] Торговый цикл успешно завершен для {symbol}.")
 
                 await asyncio.sleep(1.5)
+                if is_retest:
+                    if trade_success:
+                        self.services.logger.info(f"[PullbackWatchlist] ✅ Retest succeeded for {symbol} ({retest_direction or 'RETEST'}): Order placed on DEX.")
+                        print(f"\n✅ [Pullback Watchlist Retest Succeeded] {symbol}: Order placed on DEX.")
+                    elif not retest_failure_logged:
+                        log_retest_failure(f"Retest ended without order placement ({execution_status or 'Skipped'})")
                 return trade_success
 
             except Exception as e:
@@ -1773,6 +1893,7 @@ class TradingPipeline:
                     "reason": f"{type(e).__name__}: {str(e)[:150]}"
                 })
                 tracker.record_rejection("SYMBOL_PROCESSING_ERROR")
+                log_retest_failure(f"PipelineException: {type(e).__name__}: {e}")
                 return False
 
         # Если сканирование было запрошено вручную через /scan — всегда присылаем подробный отчёт (сводку)
@@ -1971,7 +2092,7 @@ class TradingPipeline:
                 self.services.logger.info("[Stage 1] Universe Agent сканирует DEX на наличие ликвидных активов...")
                 active_perps = []
                 try:
-                    active_perps = await self.services.fetcher.fetch_active_perps(limit=15)
+                    active_perps = await self.services.fetcher.fetch_active_perps(limit=30)
                     broad_market_data = {
                         "trending_perps": active_perps, 
                         "volume_24h": "high"
@@ -2024,7 +2145,7 @@ class TradingPipeline:
             if active_perps:
                 selected_assets = [p["symbol"] for p in active_perps[:6]]
             else:
-                selected_assets = ["BTC-USD", "ETH-USD", "SOL-USD"]
+                selected_assets = ["BTC-USD", "ETH-USD", "SOL-USD", "XAUT-USD", "QQQ-USD"]
             selected_assets = list(dict.fromkeys(selected_assets))
 
         self.services.logger.info(f"🎯 Отобраны уникальные валидные активы для сканирования: {', '.join(selected_assets)}")
@@ -2305,7 +2426,7 @@ class TradingPipeline:
             return False, "", "Cycle currently running"
 
         now_ts = time.time()
-        core_symbols = ["BTC-USD", "ETH-USD", "SOL-USD"]
+        core_symbols = ["BTC-USD", "ETH-USD", "SOL-USD", "XAUT-USD", "QQQ-USD"]
         # Expand FastRadar to top selected universe assets (0 LLM token cost)
         universe_symbols = [s for s in getattr(self, "_last_universe_symbols", []) if isinstance(s, str)]
         radar_symbols = list(dict.fromkeys(core_symbols + universe_symbols[:5]))
@@ -2612,7 +2733,7 @@ class TradingPipeline:
         ceo_verdict: Dict[str, Any],
         strategy_profile: Any,
         reason: str = "",
-        ttl_seconds: int = 2700,  # 45 minutes
+        ttl_seconds: int = 5400,  # 90 minutes (6 x 15m candles)
         target_pullback_price: Optional[float] = None
     ):
         """
@@ -2631,6 +2752,8 @@ class TradingPipeline:
         min_pullback_dist = max(0.5 * atr_14, current_price * 0.004) if atr_14 > 0 else (current_price * 0.008)
         inval_dist = 1.2 * atr_14 if atr_14 > 0 else (current_price * 0.015)
 
+        cand_reason = reason or (ceo_verdict.get("reasoning", "") if isinstance(ceo_verdict, dict) else "")
+
         # Mathematical Inverse Solver P* Integration
         if target_pullback_price is None or target_pullback_price <= 0:
             from agents.risk_manager import solve_optimal_pullback_entry, get_normalized_atr_pct
@@ -2641,6 +2764,15 @@ class TradingPipeline:
             tentative_tp_dist = max(atr_14 * 2.5, current_price * 0.035)
             tentative_tp = current_price + tentative_tp_dist if decision == "LONG" else current_price - tentative_tp_dist
 
+            base_sym_cand = symbol.split("-")[0].upper()
+            calc_notional_cand = 108.50 if base_sym_cand in ("BTC", "ETH") else 105.50
+            
+            # Authoritative dollar risk cap
+            portfolio_data = getattr(self, "_last_portfolio_data", {}) or {}
+            tot_equity = float(portfolio_data.get("total_usd") or portfolio_data.get("total_balance") or getattr(config, "STARTING_BALANCE", 85.0) or 85.0)
+            is_reduce_size = (str(strategy_mode).upper() == "REDUCE_SIZE" or "REDUCE_SIZE" in str(cand_reason).upper())
+            real_max_risk_usd = 1.35 if is_reduce_size else min(0.0215 * tot_equity, 2.00)
+
             p_star = solve_optimal_pullback_entry(
                 direction=decision,
                 current_price=current_price,
@@ -2648,8 +2780,8 @@ class TradingPipeline:
                 target_tp=tentative_tp,
                 atr_15m=atr_14,
                 max_sl_dist_pct=max_sl_pct,
-                max_risk_usd=float(getattr(config, "MAX_RISK_PER_TRADE_USD", 2.0) or 2.0),
-                min_notional_usd=100.0,
+                max_risk_usd=real_max_risk_usd,
+                min_notional_usd=calc_notional_cand,
                 min_net_rr=1.40,
                 taker_fee_pct=0.0005
             )
@@ -2691,7 +2823,9 @@ class TradingPipeline:
             "target_pullback_price": target_pullback_price,
             "target_entry": target_pullback_price,
             "invalidation_price": invalidation_price,
+            "atr_15m": atr_14,
             "directional_conf": directional_conf,
+            "directional_confidence": directional_conf,
             "conviction": conviction,
             "strategy_mode": strategy_mode,
             "reason": cand_reason,
@@ -2866,7 +3000,7 @@ class TradingPipeline:
         Checks watchlist symbols:
         1. Cleans up candidates that are already open in active_positions.
         2. Skips wake-up if directional cluster cap (2/2) for the candidate's direction is full.
-        3. Cancels/expires stale signals (> 45 min).
+        3. Cancels/expires stale signals (> 90 min / 5400s).
         4. Cancels signals if price invalidates thesis (breaks invalidation level).
         5. If pullback occurred (price touched pullback target zone), triggers immediate re-test!
         
@@ -2973,22 +3107,39 @@ class TradingPipeline:
             except Exception as rev_err:
                 self.services.logger.debug(f"[PullbackWatchlist] Reversal check error for {symbol}: {rev_err}")
 
-            # 4. Pullback check: trigger only when price covers at least 80% of distance from signal_price to target_price
+            # 4. Pullback check: dynamic corridor target_price ± 0.25 * ATR_15m
             signal_price = float(item.get("signal_price", 0.0) or item.get("initial_price", current_price))
-            pullback_hit = False
-            if direction == "LONG":
-                dist = max(0.0, signal_price - target_price)
-                trigger_lvl = target_price + (0.20 * dist) if dist > 0 else target_price
-                pullback_hit = (current_price <= trigger_lvl)
-            elif direction == "SHORT":
-                dist = max(0.0, target_price - signal_price)
-                trigger_lvl = target_price - (0.20 * dist) if dist > 0 else target_price
-                pullback_hit = (current_price >= trigger_lvl)
+            atr_15m = float(item.get("atr_15m") or item.get("atr_14") or 0.0)
+            if atr_15m <= 0:
+                atr_15m = current_price * 0.015
+            corridor_band = 0.25 * atr_15m
+            corridor_low = target_price - corridor_band
+            corridor_high = target_price + corridor_band
+
+            # Dynamic entry corridor: target_price ± 0.25 * ATR_15m
+            in_corridor = (corridor_low <= current_price <= corridor_high)
+
+            # Fast wick prick detection from latest candle between ticks
+            candle = ohlcv.get("candles_20", [{}])[-1] if (isinstance(ohlcv.get("candles_20"), list) and ohlcv.get("candles_20")) else {}
+            c_low = float(candle.get("low", current_price) or current_price)
+            c_high = float(candle.get("high", current_price) or current_price)
+
+            wick_prick = False
+            if direction == "LONG" and (c_low <= corridor_high) and (current_price <= corridor_high + corridor_band) and (current_price >= corridor_low):
+                wick_prick = True
+            elif direction == "SHORT" and (c_high >= corridor_low) and (current_price >= corridor_low - corridor_band) and (current_price <= corridor_high):
+                wick_prick = True
+
+            pullback_hit = in_corridor or wick_prick
 
             if pullback_hit:
                 print(f"\n🎯 [Pullback Watchlist] ОТКАТ ПРОИЗОШЕЛ! {symbol} ({direction}): "
-                      f"Текущая цена ${current_price:,.2f} достигла зоны отката ~${target_price:,.2f}!")
-                self.services.logger.info(f"[PullbackWatchlist] Pullback confirmed for {symbol} ({direction}) at {current_price}. Triggering entry retest.")
+                      f"Текущая цена ${current_price:,.2f} в зоне коридора [${corridor_low:,.2f} - ${corridor_high:,.2f}] "
+                      f"(Цель ~${target_price:,.2f} ± 0.25*ATR ${corridor_band:,.2f})!")
+                self.services.logger.info(
+                    f"[PullbackWatchlist] Pullback confirmed for {symbol} ({direction}) at {current_price}. "
+                    f"In corridor [{corridor_low:.4f} - {corridor_high:.4f}] around target {target_price:.4f}. Triggering entry retest."
+                )
                 symbols_to_delete.append(symbol)
                 self._priority_symbol = symbol
                 self._priority_direction = direction

@@ -72,7 +72,12 @@ class NadoTradingService(BaseTradingService):
         self.processed_fills_registry: Dict[str, dict] = {}
         self.processed_fill_digests: Set[str] = self._load_processed_fills()
         self._reconcile_lock: Optional[asyncio.Lock] = None
-        self.product_map: Dict[str, int] = {}
+        self.product_map: Dict[str, int] = {
+            "BTC": 2, "BTC-USD": 2, "ETH": 4, "ETH-USD": 4, "SOL": 8, "SOL-USD": 8,
+            "XRP": 10, "XRP-USD": 10, "BNB": 14, "BNB-USD": 14, "HYPE": 16, "HYPE-USD": 16,
+            "ZEC": 18, "ZEC-USD": 18, "XAUT": 28, "XAUT-USD": 28, "LIT": 36, "LIT-USD": 36,
+            "QQQ": 98, "QQQ-USD": 98
+        }
         self.default_subaccount_id = None
         self._position_locks: Dict[str, asyncio.Lock] = {}
         
@@ -186,6 +191,7 @@ class NadoTradingService(BaseTradingService):
                     base_symbol = p.symbol.split('-')[0].upper()
                     self.product_map[base_symbol] = p.product_id
                     self.product_map[f"{base_symbol}-USD"] = p.product_id
+                    self.product_map[f"{base_symbol}/USD"] = p.product_id
                 
             from nado_protocol.utils.bytes32 import subaccount_to_hex
             self.default_subaccount_id = subaccount_to_hex(self.wallet.get_address(), "default")
@@ -936,12 +942,28 @@ class NadoTradingService(BaseTradingService):
                     if needed_contracts > current_order_contracts:
                         taker_fee_val = float(taker_fee_pct or 0.0005)
                         bumped_risk = needed_contracts * abs(entry_price - float(sl_price)) + needed_contracts * (entry_price + float(sl_price)) * taker_fee_val
-                        max_allowed_risk = 1.35 if (str(locals().get("trade_action", "")).upper() == "REDUCE_SIZE") else float(approved_risk_usd) * 1.35
-                        if (str(locals().get("trade_action", "")).upper() == "REDUCE_SIZE") and bumped_risk > 1.35:
-                            logger.error(f"[NadoTradingService] ❌ REDUCE_SIZE_RISK_CAP_VETO: Pre-dispatch bump risk (${bumped_risk:.2f}) exceeds $1.35 cap.")
-                            self.last_execution_status = "REDUCE_SIZE_RISK_CAP_VETO"
+                        eff_hard_max = float(kwargs.get("hard_max_risk_usd") or kwargs.get("max_risk_usd") or 0.0)
+                        if eff_hard_max <= 0:
+                            tot_bal = float(getattr(self, "total_balance", 0.0) or 0.0)
+                            if tot_bal > 0:
+                                eff_hard_max = min(0.0215 * tot_bal, 2.00)
+                            else:
+                                eff_hard_max = max(float(approved_risk_usd), 2.00)
+
+                        if bumped_risk > eff_hard_max:
+                            logger.error(
+                                f"[NadoTradingService] ❌ PRE_DISPATCH_RISK_BREACH: Pre-dispatch bump risk (${bumped_risk:.2f}) "
+                                f"exceeds hard max risk cap (${eff_hard_max:.2f}). Refusing order."
+                            )
+                            self.last_execution_status = "PRE_DISPATCH_RISK_BREACH"
+                            self.last_execution_details = {
+                                "reason": "PRE_DISPATCH_RISK_BREACH",
+                                "bumped_risk_usd": bumped_risk,
+                                "hard_max_risk_usd": eff_hard_max
+                            }
                             return False
-                        new_approved_risk = min(max_allowed_risk, max(float(approved_risk_usd), bumped_risk))
+
+                        new_approved_risk = min(eff_hard_max, max(float(approved_risk_usd), bumped_risk))
                         logger.info(
                             f"[NadoTradingService] ⚡ Predispatch CLOB adjustment: Adjusted order amount from {current_order_contracts} to {needed_contracts} "
                             f"contracts (limit notional ${needed_contracts * order_limit_price:.2f} >= $102.00) to guarantee passing Nado DEX min_size. "
@@ -2415,8 +2437,9 @@ class NadoTradingService(BaseTradingService):
                 logger.debug(f"[NadoTradingService] Directional quarantine record error: {dq_err}")
 
             # Auto-Recalibration Hook (Contour 1 Walk-Forward Bayesian Calibration)
-            # Triggers periodic recalibration every 12 closed trades once minimum sample (>= 20) is met
-            if len(journal) >= 20 and len(journal) % 12 == 0:
+            # Triggers periodic recalibration every 12 closed trades once minimum sample is met
+            min_bayesian_trades = int(getattr(config, "BAYESIAN_MIN_TRADES_FOR_RECALIBRATION", 500))
+            if len(journal) >= min_bayesian_trades and len(journal) % 12 == 0:
                 logger.info(
                     f"[NadoTradingService] 🔄 Auto-recalibration cadence reached ({len(journal)} trades in journal). "
                     f"Triggering Bayesian Optimizer walk-forward recalibration..."
@@ -3736,8 +3759,8 @@ class NadoTradingService(BaseTradingService):
             or getattr(self, "is_connected", False)
         )
 
-        # Virtual close is strictly permitted ONLY if explicitly virtual and NOT an on-chain position and NOT live trading
-        is_virtual_allowed = (is_explicitly_virtual or getattr(config, "SHADOW_MODE", False)) and not is_on_chain_position and not is_live_trading
+        # Virtual close is permitted if SHADOW_MODE or explicitly virtual, provided position is not on-chain
+        is_virtual_allowed = (is_explicitly_virtual or getattr(config, "SHADOW_MODE", False)) and not is_on_chain_position
 
         if is_virtual_allowed:
             if not pos:

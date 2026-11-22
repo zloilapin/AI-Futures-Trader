@@ -33,14 +33,14 @@ class UniverseAgent(BaseAgent):
         trending_perps = broad_market_data.get("trending_perps") or []
         if not trending_perps:
             # Safe default fallback
-            default_majors = ["BTC-USD", "ETH-USD", "SOL-USD"]
+            default_majors = ["BTC-USD", "ETH-USD", "SOL-USD", "XAUT-USD", "QQQ-USD"]
             return {
                 "selected_pairs": default_majors,
-                "reasoning": "Резервный детерминированный выбор: базовые поводыри рынка (BTC, ETH, SOL)."
+                "reasoning": "Резервный детерминированный выбор: базовые поводыри рынка (BTC, ETH, SOL, XAUT, QQQ)."
             }
 
         # 1. Normalize available symbols
-        majors_priority = ["BTC-USD", "ETH-USD", "SOL-USD"]
+        majors_priority = ["BTC-USD", "ETH-USD", "SOL-USD", "XAUT-USD", "QQQ-USD"]
         selected_majors = []
         altcoins = []
 

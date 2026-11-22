@@ -404,7 +404,7 @@ class StrategyRouter:
         base_sym = symbol.split("-")[0].upper()
         both_leaders_bearish = False
         both_leaders_bullish = False
-        if base_sym not in ("BTC", "ETH", "XAUT", "PAXG") and isinstance(macro_cache, dict):
+        if base_sym not in ("BTC", "ETH", "XAUT", "PAXG", "QQQ") and isinstance(macro_cache, dict):
             btc_macro = macro_cache.get("BTC-USD") or {}
             eth_macro = macro_cache.get("ETH-USD") or {}
             btc_mtf = btc_macro.get("multi_timeframe") or {}
@@ -431,15 +431,6 @@ class StrategyRouter:
 
         # 0. Priority Pass for Confirmed Pullback Watchlist Retests (Protected Retests)
         if market_data.get("is_pullback_retest"):
-            # Regime Veto: Prohibit TREND_FOLLOWING pullback retest in TRANSITION regime
-            if str(detected_regime or "").upper() == "TRANSITION":
-                return StrategyProfile(
-                    False,
-                    "TRANSITION_RETEST_VETO",
-                    "NEUTRAL",
-                    "ОТКЛОНЕН (Макро-режим TRANSITION: трендовый ретест заблокирован из-за смены рыночной структуры)."
-                )
-
             retest_dir = str(
                 market_data.get("pullback_retest_direction")
                 or market_data.get("retest_direction")
@@ -460,6 +451,15 @@ class StrategyRouter:
                     "STRUCTURAL_REVERSAL_VETO",
                     "NEUTRAL",
                     f"ОТКЛОНЕН (STRUCTURAL_REVERSAL_VETO: Локальный слом структуры вниз (Bearish CHoCH / U-Turn Breakdown + медвежий перевес аналитиков). Лонг против разворота заблокирован: {reversal_state.get('reversal_reason')})."
+                )
+
+            # Regime Veto: Prohibit TREND_FOLLOWING pullback retest in RANGE_CHOPPY regime (avoid chop churn)
+            if str(detected_regime or "").upper() in ["RANGE_CHOPPY", "CHOP"]:
+                return StrategyProfile(
+                    False,
+                    "RANGE_CHOPPY_RETEST_VETO",
+                    "NEUTRAL",
+                    "ОТКЛОНЕН (Макро-режим RANGE_CHOPPY: трендовый ретест заблокирован во избежание распила в боковике)."
                 )
 
             # Invalidation Check: Veto if invalidation price breached
@@ -740,7 +740,7 @@ class StrategyRouter:
 
         # 3. Volatility Momentum (Scalping - ONLY permitted if ALLOW_FORBIDDEN_STRATEGIES=True)
         # 15m BB Width expansion: normal quiet chop is 0.2-0.5%, active volatility expansion is >= 0.8% (or ATR >= 0.25%)
-        if not is_transition_market and mtf_alignment in ["MIXED_CHOP", "COUNTER_TREND_WARNING"] and (bb_width_pct >= 0.8 or atr_pct >= 0.25):
+        if allow_forbidden and not is_transition_market and mtf_alignment in ["MIXED_CHOP", "COUNTER_TREND_WARNING"] and (bb_width_pct >= 0.8 or atr_pct >= 0.25):
             # Guard against deadlock if both tech_bulls and tech_bears are high
             if not (tech_bulls >= 2 and tech_bears >= 2):
                 if ob_bull and tech_bulls >= 2 and volume_spike_pct >= 100.0 and oi_trend in ["rising", "stable"]:

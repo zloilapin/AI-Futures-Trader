@@ -23,8 +23,8 @@ def mock_llm():
 # ==============================================================================
 # F-01 & F-02: StrategyRouter Pullback Retest Vetoes
 # ==============================================================================
-def test_f01_transition_retest_veto_in_router():
-    """F-01: Prohibit TREND_FOLLOWING pullback retest in TRANSITION regime early."""
+def test_f01_range_choppy_retest_veto_in_router():
+    """F-01: Prohibit TREND_FOLLOWING pullback retest in RANGE_CHOPPY regime early."""
     market_data = {
         "is_pullback_retest": True,
         "pullback_retest_direction": "LONG",
@@ -35,11 +35,11 @@ def test_f01_transition_retest_veto_in_router():
         market_data=market_data,
         valid_reports=[],
         macro_cache={},
-        detected_regime="TRANSITION"
+        detected_regime="RANGE_CHOPPY"
     )
     assert profile.has_directional_signal is False
-    assert profile.strategy_mode == "TRANSITION_RETEST_VETO"
-    assert "TRANSITION" in profile.reasoning
+    assert profile.strategy_mode == "RANGE_CHOPPY_RETEST_VETO"
+    assert "RANGE_CHOPPY" in profile.reasoning
 
 def test_f02_falling_knife_retest_veto_in_router():
     """F-02: Anti-knife catching rejects retest LONG if technical bears >= 3."""

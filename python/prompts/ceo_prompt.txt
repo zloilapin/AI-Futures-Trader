@@ -223,8 +223,8 @@ Output JSON strictly matching this schema:
 {
   "decision": "LONG",
   "directional_confidence": 85,
-  "risk_score": 75,
-  "entry_quality": 65,
+  "risk_score": 78,
+  "entry_quality": 78,
   "trade_action": "ENTER",
   "score_breakdown": {
     "bull_argument": "<int 0..50 for Bullish strength>",

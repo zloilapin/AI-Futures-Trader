@@ -1257,9 +1257,9 @@ class RiskManager(BaseAgent):
             tp_dist_base = max(atr_14 * tp_mult, current_price * min_tp_ratio)
         else:
             # Lever 5: Volatility-Adaptive Stop Loss Clamp with Structural Anchor (Step 4)
-            is_major = base_asset in ["BTC", "ETH"]
-            min_sl_dist = current_price * (0.008 if is_major else 0.010)  # 0.8% floor for majors, 1.0% for altcoins
-            max_sl_dist = current_price * (0.022 if is_major else 0.055)  # 2.2% ceiling for majors, 5.5% for volatile altcoins
+            is_major = base_asset in ["BTC", "ETH", "XAUT", "QQQ"]
+            min_sl_dist = current_price * (0.008 if is_major else 0.010)  # 0.8% floor for majors/TradFi, 1.0% for altcoins
+            max_sl_dist = current_price * (0.022 if is_major else 0.055)  # 2.2% ceiling for majors/TradFi, 5.5% for volatile altcoins
             raw_sl_dist = atr_14 * sl_mult if atr_14 > 0 else (current_price * 0.015)
 
             # Preserve wide stop for extreme outliers (e.g. stress tests with ATR > 10% of price)
@@ -1311,7 +1311,7 @@ class RiskManager(BaseAgent):
                 # Tier 3 (ZEC-USD, HYPE-USD, LIT-USD, and other high-beta alts): base 3.10%, floor 1.95%, cap 3.25%
                 clean_sym = str(symbol or _extract_cand_field(ceo_decision, "symbol", "")).replace('/', '-').upper()
                 base_coin = clean_sym.split('-')[0].strip()
-                if base_coin in ("BTC", "ETH"):
+                if base_coin in ("BTC", "ETH", "XAUT", "QQQ"):
                     tier_base_pct, tier_min_pct, tier_max_pct = 1.65, 1.20, 1.75
                 elif base_coin in ("SOL", "BNB"):
                     tier_base_pct, tier_min_pct, tier_max_pct = 2.35, 1.60, 2.50
@@ -1520,6 +1520,8 @@ class RiskManager(BaseAgent):
         # Strict Risk/Reward Floor Validation (UNIVERSAL — applies to ALL strategy modes):
         # min_rr_required is loaded from profile rules and MUST be enforced here.
         if candidate_net_rr < min_rr_required:
+            calc_notional = 108.50 if base_asset in ("BTC", "ETH") else 105.50
+            eff_risk_cap = min(float(approved_risk_usd), hard_max_risk_usd) if ('approved_risk_usd' in locals() and approved_risk_usd > 0) else hard_max_risk_usd
             p_star = solve_optimal_pullback_entry(
                 direction=decision,
                 current_price=current_price,
@@ -1527,8 +1529,8 @@ class RiskManager(BaseAgent):
                 target_tp=tp_price,
                 atr_15m=atr_14,
                 max_sl_dist_pct=max_sl_dist_allowed,
-                max_risk_usd=min(float(approved_risk_usd if ('approved_risk_usd' in locals() and approved_risk_usd > 0) else approved_budget), hard_max_risk_usd),
-                min_notional_usd=float(derivatives_data.get("min_notional", 100.0) or 100.0),
+                max_risk_usd=eff_risk_cap,
+                min_notional_usd=calc_notional,
                 min_net_rr=min_rr_required,
                 taker_fee_pct=fee_pct / 2.0 if ('fee_pct' in locals() and fee_pct > 0) else 0.0005,
             )
@@ -2197,6 +2199,8 @@ class RiskManager(BaseAgent):
                 "ZEC-USD": 0.01,
                 "BNB-USD": 0.005,
                 "ETH-USD": 0.001,
+                "QQQ-USD": 0.002,
+                "XAUT-USD": 0.001,
                 "BTC-USD": 0.00005,
             }
             canonical_sym = symbol.replace("/", "-").strip().upper()
@@ -2414,6 +2418,7 @@ class RiskManager(BaseAgent):
             "execution_mode": "SOFTWARE_TPSL" if is_software_tpsl else "NATIVE_TPSL",
             "risk_amount_usd": risk_amount_usd,
             "approved_risk_usd": risk_amount_usd,
+            "hard_max_risk_usd": hard_max_risk_usd,
             "planned_risk_usd": risk_amount_usd,
             "planned_price_risk_usd": planned_price_risk_usd,
             "base_risk_pct": base_risk,

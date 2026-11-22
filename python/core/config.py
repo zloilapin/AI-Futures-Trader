@@ -52,6 +52,8 @@ class Settings(BaseSettings):
         default=0.038,
         description="Maximum risk as fraction of deposit allowed when bumping small notional to exchange CLOB min_size ($104.00). Defaults to 3.8% (allowing standard SL on small deposits)."
     )
+    USE_EXTERNAL_TUNED_PARAMS: bool = Field(default=False)
+    BAYESIAN_MIN_TRADES_FOR_RECALIBRATION: int = Field(default=500, ge=20)
     
     LIVE_TRADING_ENABLED: bool = Field(default=False)
     NADO_LIVE_TRADING_ENABLED: bool = Field(default=False)
@@ -319,6 +321,13 @@ def get_tuned_param(key: str, default: float) -> float:
     Reads calibrated hyperparameter from tuned_hyperparams.json with hot reloading
     via mtime and strict bounding within PARAMETER_INVARIANTS.
     """
+    if not getattr(config, "USE_EXTERNAL_TUNED_PARAMS", False):
+        val = float(default)
+        if key in _SAFETY_BOUNDS:
+            low, high = _SAFETY_BOUNDS[key]
+            val = max(low, min(high, val))
+        return val
+
     resolved_path = _resolve_tuned_path()
     if resolved_path is not None and resolved_path.exists():
         try:

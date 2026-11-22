@@ -59,6 +59,8 @@ async def test_register_and_persist_pullback_candidate(clean_watchlist_file):
     assert entry["target_entry"] == 86.50
     assert entry["invalidation_price"] > 86.50
     assert entry["direction"] == "SHORT"
+    assert entry["ttl_seconds"] == 5400
+    assert abs(entry["expires_at"] - (entry["created_at"] + 5400)) < 2.0
 
     # Verify disk persistence via StateStore
     pw_path = StateStore._normalize_path("data/memory/pullback_watchlist.json")
@@ -67,6 +69,7 @@ async def test_register_and_persist_pullback_candidate(clean_watchlist_file):
         saved_data = json.load(f)
     assert "SOL-USD" in saved_data
     assert saved_data["SOL-USD"]["target_pullback_price"] == 86.50
+    assert saved_data["SOL-USD"]["ttl_seconds"] == 5400
 
 
 @pytest.mark.asyncio
@@ -170,8 +173,8 @@ async def test_risk_manager_retest_structural_sl_and_distance_gate():
     """
     risk_mgr = RiskManager(logger=MagicMock(), llm_client=MagicMock())
 
-    current_price = 86.20
-    swing_high_15m = 87.80  # Dist = (87.80 + buffer - 86.20) / 86.20 ≈ 2.15% (> 1.95%, but <= 2.50%)
+    current_price = 87.40
+    swing_high_15m = 87.80  # Dist = (87.80 + buffer - 87.40) / 87.40 ≈ 0.80% (satisfies $1.35 hard cap on min notional)
 
     ceo_decision = {
         "decision": "SHORT",
@@ -192,7 +195,7 @@ async def test_risk_manager_retest_structural_sl_and_distance_gate():
         "is_pullback_retest": True,
         "price_data": {"current_price": current_price},
         "indicators": {
-            "atr_14": 1.0,
+            "atr_14": 0.30,
             "swing_high_15m": swing_high_15m,
             "swing_low_15m": 84.0,
             "rsi_14": 46.0,
@@ -201,7 +204,8 @@ async def test_risk_manager_retest_structural_sl_and_distance_gate():
         },
         "derivatives_data": {
             "funding_rate_hourly": 0.0,
-            "taker_fee_pct": 0.0005
+            "taker_fee_pct": 0.0005,
+            "min_notional": 10.0
         }
     }
 
@@ -297,3 +301,54 @@ async def test_risk_manager_distance_veto_registers_into_pullback_watchlist(clea
         data = json.load(f)
     assert "SOL-USD" in data
     assert data["SOL-USD"]["target_entry"] == 87.0
+
+
+@pytest.mark.asyncio
+async def test_pullback_watchlist_ttl_expiration_90_minutes(clean_watchlist_file):
+    """
+    Verifies that candidates expire only after 90 minutes (5400s).
+    A candidate at t + 5000s remains active; at t + 5401s it expires and is removed.
+    """
+    mock_agents = MagicMock()
+    mock_services = MagicMock()
+    mock_services.logger = MagicMock()
+    pipeline = TradingPipeline(mock_agents, mock_services, "nado")
+    pipeline._cycle_running = False
+    pipeline.services.trading_service.active_positions = {}
+
+    now_ts = time.time()
+    # Candidate 1: created 5000s ago (83.3 min), expires at now + 400s -> still active
+    pipeline._pullback_watchlist["BTC-USD"] = {
+        "symbol": "BTC-USD",
+        "direction": "LONG",
+        "signal_price": 60000.0,
+        "target_pullback_price": 59500.0,
+        "target_entry": 59500.0,
+        "invalidation_price": 58500.0,
+        "atr_15m": 500.0,
+        "created_at": now_ts - 5000,
+        "expires_at": now_ts + 400,
+        "ttl_seconds": 5400,
+        "status": "WATCHING"
+    }
+
+    # Candidate 2: created 5500s ago (91.6 min), expired at now - 100s -> should be removed
+    pipeline._pullback_watchlist["ETH-USD"] = {
+        "symbol": "ETH-USD",
+        "direction": "LONG",
+        "signal_price": 3000.0,
+        "target_pullback_price": 2950.0,
+        "target_entry": 2950.0,
+        "invalidation_price": 2850.0,
+        "atr_15m": 30.0,
+        "created_at": now_ts - 5500,
+        "expires_at": now_ts - 100,
+        "ttl_seconds": 5400,
+        "status": "WATCHING"
+    }
+
+    pipeline.services.fetcher.fetch_ohlcv = AsyncMock(return_value={"current_price": 60000.0})
+    triggered, sym, _ = await pipeline.check_pullback_watchlist()
+
+    assert "ETH-USD" not in pipeline._pullback_watchlist
+    assert "BTC-USD" in pipeline._pullback_watchlist

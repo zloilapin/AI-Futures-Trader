@@ -21,7 +21,12 @@ class MarketDataService:
         from core.config import config
         self.is_nado = bool(config.NADO_LIVE_TRADING_ENABLED or getattr(config, "TRADING_ENGINE", "NADO") == "NADO")
         self.nado_client = nado_client
-        self.product_map = {}
+        self.product_map = {
+            "BTC": 2, "BTC-USD": 2, "ETH": 4, "ETH-USD": 4, "SOL": 8, "SOL-USD": 8,
+            "XRP": 10, "XRP-USD": 10, "BNB": 14, "BNB-USD": 14, "HYPE": 16, "HYPE-USD": 16,
+            "ZEC": 18, "ZEC-USD": 18, "XAUT": 28, "XAUT-USD": 28, "LIT": 36, "LIT-USD": 36,
+            "QQQ": 98, "QQQ-USD": 98
+        }
         if self.is_nado:
             if self.nado_client:
                 # Use the provided global Nado Client
@@ -49,6 +54,8 @@ class MarketDataService:
                 if p.product_id in perp_ids:
                     base_symbol = p.symbol.split('-')[0].upper()
                     self.product_map[base_symbol] = p.product_id
+                    self.product_map[f"{base_symbol}-USD"] = p.product_id
+                    self.product_map[f"{base_symbol}/USD"] = p.product_id
         except Exception as e:
             self._log(f"⚠️ [MarketDataService] Failed to load Nado product map: {e}")
 
@@ -85,7 +92,7 @@ class MarketDataService:
         if self.session and not self.session.closed:
             await self.session.close()
 
-    async def fetch_active_perps(self, limit: int = 15) -> List[Dict[str, Any]]:
+    async def fetch_active_perps(self, limit: int = 30) -> List[Dict[str, Any]]:
         """
         Dynamically fetches all available perpetual contracts from Nado DEX
         and sorts them by cumulative volume to always trade the most liquid pairs.
@@ -122,7 +129,15 @@ class MarketDataService:
                     # Sort by highest volume
                     data.sort(key=lambda x: x[1], reverse=True)
                     
-                    return [{"symbol": f"{sym}-USD", "volumeQuote": vol, "change_24h": None} for sym, vol in data[:limit]]
+                    # Ensure configured core majors are always retained even if outside top volume slice
+                    majors_core = {'BTC', 'ETH', 'SOL', 'XAUT', 'QQQ'}
+                    top_data = list(data[:limit])
+                    top_syms = {sym for sym, _ in top_data}
+                    for sym, vol in data[limit:]:
+                        if sym in majors_core and sym not in top_syms:
+                            top_data.append((sym, vol))
+                    
+                    return [{"symbol": f"{sym}-USD", "volumeQuote": vol, "change_24h": None} for sym, vol in top_data]
             except Exception as e:
                 self._log(f"⚠️ [MarketDataService] Failed to fetch Nado volume snapshots: {e}")
                 
@@ -133,7 +148,7 @@ class MarketDataService:
             
         self._log(f"⚠️ [MarketDataService] Nado Client not initialized. Cannot fetch active perps.")
         # Fallback list if API fails
-        return [{"symbol": f"{s}-USD", "volumeQuote": 0.0, "change_24h": None} for s in ["BTC", "ETH", "SOL", "XRP", "DOGE", "ADA", "LINK", "AVAX"]]
+        return [{"symbol": f"{s}-USD", "volumeQuote": 0.0, "change_24h": None} for s in ["BTC", "ETH", "SOL", "XAUT", "QQQ", "ZEC", "BNB", "HYPE", "LIT"]]
 
 
     def _normalize_candles(self, raw_candles: List[Any]) -> List[Dict[str, float]]:
@@ -181,6 +196,71 @@ class MarketDataService:
                 normalized.append(c_dict)
         return normalized
 
+
+    @staticmethod
+    def forward_fill_candles(
+        candles: List[Dict[str, Any]],
+        interval_min: int,
+        max_gap_candles: int = 16
+    ) -> List[Dict[str, Any]]:
+        """
+        Restores regular time grid for candles (15m, 1H, 4H) by forward-filling
+        internal gaps between real candles with flat synthetic candles:
+        - open = high = low = close = prev_close
+        - volume = 0.0
+        - timestamp = prev_ts + k * step_sec
+
+        Safety invariants:
+        1. Only fills INTERNAL gaps between real candles where gap <= max_gap_candles.
+        2. Gaps larger than max_gap_candles (>16 candles) are NOT filled to expose major feed outages.
+        3. Never forward-fills beyond the last real candle up to now() - tail freshness is preserved
+           so DataQualityGuard can deterministically detect stale/closed markets.
+        """
+        if not candles or len(candles) < 2:
+            return list(candles or [])
+
+        step_sec = interval_min * 60
+        if step_sec <= 0:
+            return list(candles)
+
+        filled: List[Dict[str, Any]] = [candles[0]]
+
+        for i in range(1, len(candles)):
+            prev = filled[-1]
+            curr = candles[i]
+
+            prev_ts = prev.get("timestamp")
+            curr_ts = curr.get("timestamp")
+
+            if prev_ts is not None and curr_ts is not None:
+                try:
+                    p_ts = float(prev_ts)
+                    c_ts = float(curr_ts)
+
+                    if c_ts > p_ts:
+                        time_diff = c_ts - p_ts
+                        num_intervals = int(round(time_diff / step_sec))
+                        missing_steps = num_intervals - 1
+
+                        if 0 < missing_steps <= max_gap_candles:
+                            prev_close = float(prev.get("close", 0.0) or 0.0)
+                            for k in range(1, missing_steps + 1):
+                                synth_ts = p_ts + (k * step_sec)
+                                synth_candle = {
+                                    "open": prev_close,
+                                    "high": prev_close,
+                                    "low": prev_close,
+                                    "close": prev_close,
+                                    "volume": 0.0,
+                                    "timestamp": synth_ts
+                                }
+                                filled.append(synth_candle)
+                except (ValueError, TypeError):
+                    pass
+
+            filled.append(curr)
+
+        return filled
 
     async def _fetch_nado_candles(self, symbol: str, interval_min: int, limit: int) -> list:
         base_symbol = symbol.split('-')[0].upper()
@@ -244,6 +324,7 @@ class MarketDataService:
                         pass
                 parsed.append(candle_dict)
             if parsed:
+                parsed = self.forward_fill_candles(parsed, interval_min=interval_min, max_gap_candles=16)
                 if cache_key in self._candle_cache:
                     cached_time, cached_candles = self._candle_cache[cache_key]
                     # Do not overwrite a longer cached list with a shorter one within TTL

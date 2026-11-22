@@ -52,6 +52,8 @@ NADO_SIZE_INCREMENTS: Dict[str, float] = {
     "ZEC": 0.01,
     "BNB": 0.005,
     "ETH": 0.001,
+    "QQQ": 0.002,
+    "XAUT": 0.001,
     "BTC": 0.00005,
 }
 
