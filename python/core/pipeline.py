@@ -853,7 +853,7 @@ class TradingPipeline:
                     return False
 
                 # PRE-DEBATE PULLBACK GATE (Saves 70-80% LLM tokens)
-                # If trend & structure are confirmed by StrategyRouter, but price is detached from 20 EMA (> 0.5 * ATR_15m),
+                # If trend & structure are confirmed by StrategyRouter, but price is detached from 20 EMA (> 0.85 * ATR_15m),
                 # do not launch Stage 4 Bull/Bear/CEO debates!
                 # Route candidate directly to PullbackWatchlist for free (0 tokens).
                 # Debates will be invoked only when price enters the value zone (20 EMA ± 0.25 * ATR_15m).
@@ -873,7 +873,7 @@ class TradingPipeline:
                     and ema_20_gate > 0
                     and atr_14_gate > 0
                 ):
-                    extension_threshold = 0.50 * atr_14_gate
+                    extension_threshold = 0.85 * atr_14_gate
                     is_extended = False
                     if target_dir_gate == "LONG" and (curr_px - ema_20_gate) > extension_threshold:
                         is_extended = True
@@ -884,7 +884,7 @@ class TradingPipeline:
                         dist_to_ema = abs(curr_px - ema_20_gate)
                         gate_reason = (
                             f"Pre-Debate Pullback Gate: {symbol} ({target_dir_gate}) оторван от 20 EMA "
-                            f"(дистанция ${dist_to_ema:,.2f} > 0.5*ATR ${extension_threshold:,.2f}). "
+                            f"(дистанция ${dist_to_ema:,.2f} > 0.85*ATR ${extension_threshold:,.2f}). "
                             f"Текущая ${curr_px:,.2f}, 20 EMA ${ema_20_gate:,.2f}."
                         )
                         print(f"⏸️ [Pre-Debate Gate] {gate_reason} Дебаты пропущены -> отправлен в Watchlist (0 токенов).")

@@ -42,7 +42,7 @@ def create_mock_agents():
 async def test_pre_debate_pullback_gate_skips_debates_when_extended_long(clean_watchlist_file):
     """
     Verifies that when an asset is confirmed by StrategyRouter as LONG,
-    but price is extended from 20 EMA (> 0.5 * ATR_15m):
+    but price is extended from 20 EMA (> 0.85 * ATR_15m):
     1. Stage 4 debates (Bull/Bear) are NOT called (100% token savings).
     2. Asset is immediately registered in _pullback_watchlist at target_pullback_price = 20 EMA.
     3. Pipeline candidate evaluation returns False without LLM debate costs.
@@ -160,7 +160,7 @@ async def test_pre_debate_pullback_gate_skips_debates_when_extended_short(clean_
 @pytest.mark.asyncio
 async def test_pre_debate_pullback_gate_allows_debates_when_near_20_ema(clean_watchlist_file):
     """
-    Verifies that when price is within 0.5 * ATR of 20 EMA, debates proceed.
+    Verifies that when price is within 0.85 * ATR of 20 EMA, debates proceed.
     """
     mock_agents = create_mock_agents()
 
@@ -174,7 +174,7 @@ async def test_pre_debate_pullback_gate_allows_debates_when_near_20_ema(clean_wa
     pipeline.data_guard = MagicMock()
     pipeline.data_guard.validate.return_value = (True, "OK")
 
-    # Current price 100.20 is very close to ema_20=100.0 (dist 0.20 <= 0.5 * 2.0 = 1.0)
+    # Current price 100.20 is very close to ema_20=100.0 (dist 0.20 <= 0.85 * 2.0 = 1.70)
     market_data = {
         "price_data": {"current_price": 100.20, "timestamp": time.time()},
         "indicators": {
@@ -204,6 +204,60 @@ async def test_pre_debate_pullback_gate_allows_debates_when_near_20_ema(clean_wa
     # Bull and Bear debates MUST be invoked because price is at value level
     assert mock_agents.bull.analyze.called is True
     assert mock_agents.bear.analyze.called is True
+
+
+@pytest.mark.asyncio
+async def test_pre_debate_pullback_gate_allows_debates_in_expanded_threshold(clean_watchlist_file):
+    """
+    Verifies that with the expanded 0.85 * ATR threshold (0.50 -> 0.85 * ATR),
+    a setup at distance 1.30 (0.65 * ATR) from 20 EMA is NO LONGER sent to PullbackWatchlist,
+    and directly proceeds to Bull/Bear debates.
+    """
+    mock_agents = create_mock_agents()
+
+    mock_services = MagicMock()
+    mock_services.logger = MagicMock()
+    mock_services.trading_service.active_positions = {}
+    mock_services.trading_service.get_market_limits = AsyncMock(return_value={"size_increment": 0.01, "price_increment": 0.01})
+    mock_services.trading_service.get_portfolio_summary = AsyncMock(return_value={"total_usd": 1000.0, "total_balance": 1000.0})
+
+    pipeline = TradingPipeline(mock_agents, mock_services, "nado")
+    pipeline.data_guard = MagicMock()
+    pipeline.data_guard.validate.return_value = (True, "OK")
+
+    # Current price 101.30, ema_20=100.0, atr_14=2.0 -> dist 1.30.
+    # 0.50 * 2.0 = 1.00 (would be extended under old threshold)
+    # 0.85 * 2.0 = 1.70 (within threshold, debates allowed)
+    market_data = {
+        "price_data": {"current_price": 101.30, "timestamp": time.time()},
+        "indicators": {
+            "ema_20": 100.0,
+            "atr_14": 2.0,
+            "current_price": 101.30
+        },
+        "multi_timeframe": {}
+    }
+    pipeline.services.fetcher.fetch_all_market_data = AsyncMock(return_value=market_data)
+
+    with patch("core.strategy_router.StrategyRouter.evaluate") as mock_router:
+        mock_router.return_value = StrategyProfile(
+            has_directional_signal=True,
+            strategy_mode="TREND_FOLLOWING",
+            direction_bias="LONG",
+            reasoning="Trend confirmed bullish"
+        )
+
+        res = await pipeline.evaluate_candidate(
+            symbol="SOL-USD",
+            cycle_number=1,
+            detected_regime="TRENDING",
+            profile="BALANCED"
+        )
+
+    # Under 0.85 * ATR, debates MUST be called
+    assert mock_agents.bull.analyze.called is True
+    assert mock_agents.bear.analyze.called is True
+    assert "SOL-USD" not in pipeline._pullback_watchlist
 
 
 @pytest.mark.asyncio
