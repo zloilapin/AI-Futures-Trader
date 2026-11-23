@@ -1439,7 +1439,7 @@ CRITICAL: Return RAW JSON ONLY. Your output MUST start immediately with '{{' and
             # high fear/greed reflects healthy momentum rather than exhaustion reversal.
             macro_reg = str((market_context or {}).get("macro_regime") or ((market_context or {}).get("market_data") or {}).get("macro_regime") or "").upper()
             ctx_ind = ((market_context or {}).get("market_data") or {}).get("indicators") or (market_context or {}).get("indicators") or {}
-            bb_pos = float(ctx_ind.get("bb_pos_pct") or 50.0)
+            bb_pos = float(ctx_ind.get("bb_position_pct") or ctx_ind.get("bb_pos_pct") or ctx_ind.get("bb_pos") or 50.0)
             in_exhaustion_band = (bb_pos > 85.0 if dec == "LONG" else (bb_pos < 15.0 if dec == "SHORT" else False))
             is_trending = ("TREND" in macro_reg)
             trend_expanding = float(ctx_ind.get("trend_strength_1h") or ctx_ind.get("adx") or 30.0) >= 20.0

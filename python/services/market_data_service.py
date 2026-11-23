@@ -142,9 +142,15 @@ class MarketDataService:
                 self._log(f"⚠️ [MarketDataService] Failed to fetch Nado volume snapshots: {e}")
                 
         # If dynamic fetch fails, fallback to product_map keys
-            stablecoins = {'USDT', 'USDC', 'USDE', 'DAI', 'USD'}
-            nado_symbols = [sym for sym in self.product_map.keys() if sym.upper() not in stablecoins]
-            return [{"symbol": f"{sym}-USD", "volumeQuote": 10000000, "change_24h": None} for sym in nado_symbols[:limit]]
+        stablecoins = {'USDT', 'USDC', 'USDE', 'DAI', 'USD'}
+        seen_bases = set()
+        unique_bases = []
+        for sym in self.product_map.keys():
+            base = sym.replace('/', '-').split('-')[0].upper()
+            if base not in stablecoins and base not in seen_bases:
+                seen_bases.add(base)
+                unique_bases.append(base)
+        return [{"symbol": f"{base}-USD", "volumeQuote": 10000000, "change_24h": None} for base in unique_bases[:limit]]
             
         self._log(f"⚠️ [MarketDataService] Nado Client not initialized. Cannot fetch active perps.")
         # Fallback list if API fails
@@ -1207,6 +1213,19 @@ class MarketDataService:
                 except Exception as box_err:
                     self._log(f"⚠️ [MarketDataService] Error computing 48h box: {box_err}", level="debug")
 
+                # Propagate real 1h ATR to indicators and volatility_metrics
+                tf_1h_dict = (mtf.get("tf_1h") or {}) if isinstance(mtf, dict) else {}
+                atr_1h = float(tf_1h_dict.get("atr") or tf_1h_dict.get("atr_14") or 0.0)
+                atr_1h_pct = round((atr_1h / current_price) * 100, 4) if (current_price > 0 and atr_1h > 0) else 0.0
+                if isinstance(indicators, dict) and atr_1h > 0:
+                    indicators["atr_1h"] = round(atr_1h, 6)
+                    indicators["atr_1h_pct"] = atr_1h_pct
+
+                volatility_metrics = {
+                    "atr_1h": round(atr_1h, 6),
+                    "atr_1h_pct": atr_1h_pct
+                }
+
                 return {
                     "exchange": self.exchange_name,
                     "symbol": symbol,
@@ -1215,6 +1234,7 @@ class MarketDataService:
                     "order_book_data": ob,
                     "derivatives_data": oi,
                     "indicators": indicators,
+                    "volatility_metrics": volatility_metrics,
                     "news_data": news
                 }
             except Exception as e:

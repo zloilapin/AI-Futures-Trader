@@ -278,7 +278,7 @@ class SentinelAgent:
             if not is_anti_bot_mr and strategy_mode in ["BREAKOUT", "VOLATILITY_MOMENTUM"] and age_minutes >= 75.0:
                 cur_r = (profit_distance / planned_r_dist) if planned_r_dist > 0 else 0.0
                 be_target = entry + cost_buffer
-                if max_mfe >= 0.45 and cur_r <= 0.15:
+                if max_mfe >= 0.45 and cur_r <= 0.15 and current_price > (be_target + 0.001 * entry):
                     if current_sl < be_target:
                         candidate_sl = be_target
                         new_state = "BREAKOUT_STAGNATION_BE"
@@ -309,7 +309,7 @@ class SentinelAgent:
                 be_target = entry + cost_buffer
                 min_be_r = 0.25 if strategy_mode == "TREND_FOLLOWING" else 0.15
                 is_modest_profit = (planned_r_dist > 0 and profit_distance >= min_be_r * planned_r_dist) or (profit_distance >= min_be_r * eval_atr)
-                if is_modest_profit and current_sl < be_target:
+                if is_modest_profit and current_price > (be_target + 0.001 * entry) and current_sl < be_target:
                     candidate_sl = be_target
                     new_state = "TIME_STOP_BE"
                     reasoning = f"Time-Stop: Позиция удерживается {age_minutes:.0f}м (>={t1_age:.0f}м) с прибылью (+{profit_distance:.4f} >= {min_be_r:.2f}R). SL подтянут в безубыток для защиты от отката."
@@ -370,12 +370,14 @@ class SentinelAgent:
                     candidate_sl = trail_target
                     new_state = "TRAILING"
 
-            # Enforce Monotonic SL (Never worsen)
+            # Enforce Monotonic SL (Never worsen) & Geometric Invariant
             if candidate_sl is not None:
-                new_sl = max(current_sl, candidate_sl) if current_sl > 0 else candidate_sl
+                max_allowed_sl = current_price * (1.0 - 0.0010)
+                clamped_candidate = min(candidate_sl, max_allowed_sl)
+                new_sl = max(current_sl, clamped_candidate) if current_sl > 0 else clamped_candidate
                 # Check minimum improvement threshold (>= 0.15R hysteresis when three_stage_trailing is explicitly set)
                 min_hysteresis = max(effective_min_improve, 0.15 * planned_r_dist) if (bool(pos.get("three_stage_trailing")) and planned_r_dist > 0) else effective_min_improve
-                if current_sl == 0 or (new_sl - current_sl) >= min_hysteresis:
+                if (current_sl == 0 or (new_sl - current_sl) >= min_hysteresis) and new_sl < current_price:
                     return {"new_sl": new_sl, "state": new_state, "reasoning": reasoning}
 
         else: # SHORT
@@ -445,7 +447,7 @@ class SentinelAgent:
             if not is_anti_bot_mr and strategy_mode in ["BREAKOUT", "VOLATILITY_MOMENTUM"] and age_minutes >= 75.0:
                 cur_r = (profit_distance / planned_r_dist) if planned_r_dist > 0 else 0.0
                 be_target = entry - cost_buffer
-                if max_mfe >= 0.45 and cur_r <= 0.15:
+                if max_mfe >= 0.45 and cur_r <= 0.15 and current_price < (be_target - 0.001 * entry):
                     if current_sl > be_target or current_sl == 0:
                         candidate_sl = be_target
                         new_state = "BREAKOUT_STAGNATION_BE"
@@ -476,7 +478,7 @@ class SentinelAgent:
                 be_target = entry - cost_buffer
                 min_be_r = 0.25 if strategy_mode == "TREND_FOLLOWING" else 0.15
                 is_modest_profit = (planned_r_dist > 0 and profit_distance >= min_be_r * planned_r_dist) or (profit_distance >= min_be_r * eval_atr)
-                if is_modest_profit and (current_sl > be_target or current_sl == 0):
+                if is_modest_profit and current_price < (be_target - 0.001 * entry) and (current_sl > be_target or current_sl == 0):
                     candidate_sl = be_target
                     new_state = "TIME_STOP_BE"
                     reasoning = f"Time-Stop: Позиция удерживается {age_minutes:.0f}м (>={t1_age:.0f}м) с прибылью (+{profit_distance:.4f} >= {min_be_r:.2f}R). SL подтянут в безубыток для защиты от отката."
@@ -537,12 +539,14 @@ class SentinelAgent:
                     candidate_sl = trail_target
                     new_state = "TRAILING"
 
-            # Enforce Monotonic SL (Never worsen)
+            # Enforce Monotonic SL (Never worsen) & Geometric Invariant
             if candidate_sl is not None:
-                new_sl = min(current_sl, candidate_sl) if current_sl > 0 else candidate_sl
+                min_allowed_sl = current_price * (1.0 + 0.0010)
+                clamped_candidate = max(candidate_sl, min_allowed_sl)
+                new_sl = min(current_sl, clamped_candidate) if current_sl > 0 else clamped_candidate
                 # Check minimum improvement threshold (>= 0.15R hysteresis when three_stage_trailing is explicitly set)
                 min_hysteresis = max(effective_min_improve, 0.15 * planned_r_dist) if (bool(pos.get("three_stage_trailing")) and planned_r_dist > 0) else effective_min_improve
-                if current_sl == 0 or (current_sl - new_sl) >= min_hysteresis:
+                if (current_sl == 0 or (current_sl - new_sl) >= min_hysteresis) and new_sl > current_price:
                     return {"new_sl": new_sl, "state": new_state, "reasoning": reasoning}
 
         return {"new_sl": None, "state": current_state, "reasoning": "No update required."}

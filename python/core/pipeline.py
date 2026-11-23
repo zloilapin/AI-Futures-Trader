@@ -2520,9 +2520,11 @@ class TradingPipeline:
                 # 4. Определяем направление импульса
                 impulse_dir = "SHORT" if is_breakdown else "LONG"
 
-                # 5. Не будим пайплайн, если слоты этого направления заняты (макс 2 с риском, до 3 если 1+ в БУ)
-                max_dir_total = 3 if directional_counts.get(impulse_dir, 0) > directional_risk_counts.get(impulse_dir, 0) else 2
-                if directional_counts.get(impulse_dir, 0) >= max_dir_total or directional_risk_counts.get(impulse_dir, 0) >= max_directional_risk:
+                # 5. Directional Quarantine & Slot Check (SSOT)
+                from core.directional_quarantine import directional_quarantine
+                effective_dir_cap, _ = directional_quarantine.get_effective_directional_cap(impulse_dir, base_cap=2)
+                max_dir_total = (effective_dir_cap + 1) if directional_counts.get(impulse_dir, 0) > directional_risk_counts.get(impulse_dir, 0) else effective_dir_cap
+                if directional_counts.get(impulse_dir, 0) >= max_dir_total or directional_risk_counts.get(impulse_dir, 0) >= effective_dir_cap:
                     continue
 
                 # 5.5. Wash-Volume Rejection (Защита от поинт-фармеров Nado DEX):
@@ -2761,7 +2763,10 @@ class TradingPipeline:
         cand_reason = reason or (ceo_verdict.get("reasoning", "") if isinstance(ceo_verdict, dict) else "")
 
         # Mathematical Inverse Solver P* Integration
-        if target_pullback_price is None or target_pullback_price <= 0:
+        is_p_star = False
+        if target_pullback_price is not None and target_pullback_price > 0:
+            is_p_star = True
+        else:
             from agents.risk_manager import solve_optimal_pullback_entry, get_normalized_atr_pct
             norm_atr_pct = get_normalized_atr_pct(market_data, current_price)
             max_sl_pct = max(1.25, min(3.50, 1.85 * norm_atr_pct))
@@ -2793,7 +2798,9 @@ class TradingPipeline:
             )
             if p_star is not None:
                 target_pullback_price = p_star
+                is_p_star = True
             else:
+                is_p_star = False
                 if decision == "LONG":
                     target_pullback_price = round(
                         min(ema_20, current_price - min_pullback_dist) if (ema_20 > 0 and ema_20 < current_price) else (current_price - min_pullback_dist),
@@ -2828,6 +2835,7 @@ class TradingPipeline:
             "signal_price": current_price,
             "target_pullback_price": target_pullback_price,
             "target_entry": target_pullback_price,
+            "is_p_star": is_p_star,
             "invalidation_price": invalidation_price,
             "atr_15m": atr_14,
             "directional_conf": directional_conf,
@@ -3063,9 +3071,11 @@ class TradingPipeline:
 
             direction = item["direction"]
 
-            # 2. Directional Cluster Cap Check: if 2/2 slots for direction already full, do not wake pipeline
+            # 2. Directional Cluster Cap Check via DirectionalQuarantine SSOT
             target_dir = str(direction).upper()
-            if active_counts.get(target_dir, 0) >= 2:
+            from core.directional_quarantine import directional_quarantine
+            effective_dir_cap, _ = directional_quarantine.get_effective_directional_cap(target_dir, base_cap=2)
+            if active_counts.get(target_dir, 0) >= effective_dir_cap:
                 # Do not delete yet (thesis might still be active), but do not poll price or wake pipeline
                 continue
 
@@ -3113,30 +3123,39 @@ class TradingPipeline:
             except Exception as rev_err:
                 self.services.logger.debug(f"[PullbackWatchlist] Reversal check error for {symbol}: {rev_err}")
 
-            # 4. Pullback check: dynamic corridor target_price ± 0.25 * ATR_15m
+            # 4. Pullback check
             signal_price = float(item.get("signal_price", 0.0) or item.get("initial_price", current_price))
-            atr_15m = float(item.get("atr_15m") or item.get("atr_14") or 0.0)
-            if atr_15m <= 0:
-                atr_15m = current_price * 0.015
-            corridor_band = 0.25 * atr_15m
-            corridor_low = target_price - corridor_band
-            corridor_high = target_price + corridor_band
-
-            # Dynamic entry corridor: target_price ± 0.25 * ATR_15m
-            in_corridor = (corridor_low <= current_price <= corridor_high)
-
-            # Fast wick prick detection from latest candle between ticks
+            is_strict_p_star = bool(item.get("is_p_star"))
             candle = ohlcv.get("candles_20", [{}])[-1] if (isinstance(ohlcv.get("candles_20"), list) and ohlcv.get("candles_20")) else {}
             c_low = float(candle.get("low", current_price) or current_price)
             c_high = float(candle.get("high", current_price) or current_price)
 
-            wick_prick = False
-            if direction == "LONG" and (c_low <= corridor_high) and (current_price <= corridor_high + corridor_band) and (current_price >= corridor_low):
-                wick_prick = True
-            elif direction == "SHORT" and (c_high >= corridor_low) and (current_price >= corridor_low - corridor_band) and (current_price <= corridor_high):
-                wick_prick = True
+            if is_strict_p_star:
+                # P* solver entry: must genuinely touch target_price with narrow buffer <= 0.05%
+                narrow_buf = target_price * 0.0005
+                corridor_low = target_price - narrow_buf
+                corridor_high = target_price + narrow_buf
+                corridor_band = narrow_buf
+                if direction == "LONG":
+                    pullback_hit = (current_price <= target_price + narrow_buf) or (c_low <= target_price + narrow_buf and current_price <= target_price + 2 * narrow_buf)
+                else: # SHORT
+                    pullback_hit = (current_price >= target_price - narrow_buf) or (c_high >= target_price - narrow_buf and current_price >= target_price - 2 * narrow_buf)
+            else:
+                atr_15m = float(item.get("atr_15m") or item.get("atr_14") or 0.0)
+                if atr_15m <= 0:
+                    atr_15m = current_price * 0.015
+                corridor_band = 0.25 * atr_15m
+                corridor_low = target_price - corridor_band
+                corridor_high = target_price + corridor_band
 
-            pullback_hit = in_corridor or wick_prick
+                in_corridor = (corridor_low <= current_price <= corridor_high)
+                wick_prick = False
+                if direction == "LONG" and (c_low <= corridor_high) and (current_price <= corridor_high + corridor_band) and (current_price >= corridor_low):
+                    wick_prick = True
+                elif direction == "SHORT" and (c_high >= corridor_low) and (current_price >= corridor_low - corridor_band) and (current_price <= corridor_high):
+                    wick_prick = True
+
+                pullback_hit = in_corridor or wick_prick
 
             if pullback_hit:
                 print(f"\n🎯 [Pullback Watchlist] ОТКАТ ПРОИЗОШЕЛ! {symbol} ({direction}): "

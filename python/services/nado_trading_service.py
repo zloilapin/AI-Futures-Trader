@@ -99,6 +99,7 @@ class NadoTradingService(BaseTradingService):
         self.fast_monitor_running: bool = False
         self.fast_monitor_last_heartbeat: float = 0.0
         self._latest_prices: Dict[str, float] = {}
+        self._sl_update_in_flight: Set[str] = set()
         self.market_data_service = self  # Backwards compatibility alias
         self._load_state()
         
@@ -1277,19 +1278,37 @@ class NadoTradingService(BaseTradingService):
                             ioc_price_x18 = ((ioc_price_x18 + price_increment - 1) // price_increment) * price_increment
                         
                         final_limit_price = float(Decimal(ioc_price_x18) / Decimal(10**18))
-                        if final_limit_price > 0 and (float(Decimal(abs(amount_x18)) / Decimal(10**18)) * final_limit_price) < 101.0:
+                        if final_limit_price > 0 and (float(Decimal(abs(amount_x18)) / Decimal(10**18)) * final_limit_price) < CLOB_MIN_NOTIONAL_USD:
                             size_inc_float = float(Decimal(size_increment) / Decimal(10**18))
                             if size_inc_float > 0:
                                 cur_cntr = float(Decimal(abs(amount_x18)) / Decimal(10**18))
-                                needed_contracts = math.ceil(101.0 / final_limit_price / size_inc_float) * size_inc_float
+                                needed_contracts = math.ceil(CLOB_MIN_NOTIONAL_USD / final_limit_price / size_inc_float) * size_inc_float
                                 abs_amt = int(Decimal(str(round(needed_contracts, 8))) * Decimal(10**18))
                                 abs_amt = (abs_amt // size_increment) * size_increment
                                 amount_x18 = abs_amt if amount_x18 >= 0 else -abs_amt
                                 if needed_contracts > cur_cntr:
                                     taker_fee_val = float(taker_fee_pct or 0.0005)
                                     bumped_risk = needed_contracts * abs(entry_price - float(sl_price)) + needed_contracts * (entry_price + float(sl_price)) * taker_fee_val
-                                    max_allowed_risk = float(approved_risk_usd) * 1.35
-                                    new_approved_risk = min(max_allowed_risk, max(float(approved_risk_usd), bumped_risk))
+                                    raw_hard_max = kwargs.get("hard_max_risk_usd") or kwargs.get("max_risk_usd")
+                                    eff_hard_max = float(raw_hard_max) if raw_hard_max else float(approved_risk_usd)
+                                    if eff_hard_max <= 0:
+                                        tot_bal = float(getattr(self, "total_balance", 0.0) or 0.0)
+                                        eff_hard_max = min(0.0215 * tot_bal, 2.00) if tot_bal > 0 else float(approved_risk_usd)
+
+                                    if bumped_risk > eff_hard_max:
+                                        logger.error(
+                                            f"[NadoTradingService] ❌ PRE_DISPATCH_RISK_BREACH (code 2008 IOC fallback): Pre-dispatch bump risk (${bumped_risk:.2f}) "
+                                            f"exceeds hard max risk cap (${eff_hard_max:.2f}). Refusing order."
+                                        )
+                                        self.last_execution_status = "PRE_DISPATCH_RISK_BREACH"
+                                        self.last_execution_details = {
+                                            "reason": "PRE_DISPATCH_RISK_BREACH",
+                                            "bumped_risk_usd": bumped_risk,
+                                            "hard_max_risk_usd": eff_hard_max
+                                        }
+                                        return False
+
+                                    new_approved_risk = min(eff_hard_max, max(float(approved_risk_usd), bumped_risk))
                                     logger.info(
                                         f"[NadoTradingService] ⚡ Predispatch CLOB adjustment (IOC fallback): Synchronized approved_risk_usd: "
                                         f"${float(approved_risk_usd):.2f} -> ${new_approved_risk:.2f}."
@@ -1507,6 +1526,44 @@ class NadoTradingService(BaseTradingService):
                                     ioc_raw_limit = entry_price * (1.0 - slip_buffer)
                                     ioc_price_x18 = int(Decimal(str(round(ioc_raw_limit, 8))) * Decimal(10**18))
                                     ioc_price_x18 = ((ioc_price_x18 + price_increment - 1) // price_increment) * price_increment
+
+                                final_limit_price = float(Decimal(ioc_price_x18) / Decimal(10**18))
+                                if final_limit_price > 0 and (float(Decimal(abs(amount_x18)) / Decimal(10**18)) * final_limit_price) < CLOB_MIN_NOTIONAL_USD:
+                                    size_inc_float = float(Decimal(size_increment) / Decimal(10**18))
+                                    if size_inc_float > 0:
+                                        cur_cntr = float(Decimal(abs(amount_x18)) / Decimal(10**18))
+                                        needed_contracts = math.ceil(CLOB_MIN_NOTIONAL_USD / final_limit_price / size_inc_float) * size_inc_float
+                                        abs_amt = int(Decimal(str(round(needed_contracts, 8))) * Decimal(10**18))
+                                        abs_amt = (abs_amt // size_increment) * size_increment
+                                        amount_x18 = abs_amt if amount_x18 >= 0 else -abs_amt
+                                        if needed_contracts > cur_cntr:
+                                            taker_fee_val = float(taker_fee_pct or 0.0005)
+                                            bumped_risk = needed_contracts * abs(entry_price - float(sl_price)) + needed_contracts * (entry_price + float(sl_price)) * taker_fee_val
+                                            raw_hard_max = kwargs.get("hard_max_risk_usd") or kwargs.get("max_risk_usd")
+                                            eff_hard_max = float(raw_hard_max) if raw_hard_max else float(approved_risk_usd)
+                                            if eff_hard_max <= 0:
+                                                tot_bal = float(getattr(self, "total_balance", 0.0) or 0.0)
+                                                eff_hard_max = min(0.0215 * tot_bal, 2.00) if tot_bal > 0 else float(approved_risk_usd)
+
+                                            if bumped_risk > eff_hard_max:
+                                                logger.error(
+                                                    f"[NadoTradingService] ❌ PRE_DISPATCH_RISK_BREACH (POST_ONLY timeout IOC fallback): "
+                                                    f"Pre-dispatch bump risk (${bumped_risk:.2f}) exceeds hard max risk cap (${eff_hard_max:.2f}). Refusing order."
+                                                )
+                                                self.last_execution_status = "PRE_DISPATCH_RISK_BREACH"
+                                                self.last_execution_details = {
+                                                    "reason": "PRE_DISPATCH_RISK_BREACH",
+                                                    "bumped_risk_usd": bumped_risk,
+                                                    "hard_max_risk_usd": eff_hard_max
+                                                }
+                                                return False
+
+                                            new_approved_risk = min(eff_hard_max, max(float(approved_risk_usd), bumped_risk))
+                                            logger.info(
+                                                f"[NadoTradingService] ⚡ Predispatch CLOB adjustment (POST_ONLY timeout IOC fallback): "
+                                                f"Synchronized approved_risk_usd: ${float(approved_risk_usd):.2f} -> ${new_approved_risk:.2f}."
+                                            )
+                                            approved_risk_usd = new_approved_risk
 
                                 ioc_order = OrderParams(
                                     sender=sender,
@@ -2816,11 +2873,23 @@ class NadoTradingService(BaseTradingService):
                             reason_tag = "TIME_STOP_BE"
 
                         logger.info(f"[NadoTradingService] 🚨 Stage 1.5 Software {reason} triggered for {symbol} at {current_price:.4f} (SL: {sl_price:.4f}, Buffer: {sl_buffer_pct*100:.2f}%)!")
-                        lock = self._get_position_lock(symbol)
-                        async with lock:
-                            if symbol not in self.active_positions and symbol.split('-')[0].upper() not in self.active_positions:
-                                return closed_reports
-                            success, realized_pnl = await self.force_close_position(symbol, bypass_check=True, exit_reason=reason_tag)
+                        success = False
+                        realized_pnl = 0.0
+                        try:
+                            lock = self._get_position_lock(symbol)
+                            async with lock:
+                                if symbol not in self.active_positions and symbol.split('-')[0].upper() not in self.active_positions:
+                                    return closed_reports
+                                success, realized_pnl = await self.force_close_position(symbol, bypass_check=True, exit_reason=reason_tag)
+                        except Exception as e_close:
+                            logger.error(f"[NadoTradingService] ❌ Exception in force_close_position for {symbol}: {e_close}")
+                            success = False
+                        finally:
+                            if not success:
+                                target_p = self.active_positions.get(symbol) or self.active_positions.get(symbol.split('-')[0].upper())
+                                if target_p:
+                                    target_p["is_closing"] = False
+                                    logger.warning(f"[NadoTradingService] ⚠️ Reset is_closing=False for {symbol} after failed close attempt.")
                         if success:
                             close_info = getattr(self, "_last_close_info", {}).get(symbol) or {}
                             exit_p = close_info.get("exit_price") or current_price
@@ -6866,15 +6935,19 @@ class NadoTradingService(BaseTradingService):
                             p_risk = float(pos.get("planned_risk_usd", 0.0) or pos.get("approved_risk_usd", 0.0) or 0.0)
                             cnt = float(pos.get("contracts", 0.0) or pos.get("amount", 0.0) or 0.0)
                             pos_dir = str(pos.get("direction", "LONG")).upper()
+                            entry = float(pos.get("entry_price", 0.0) or 0.0)
+                            initial_sl = float(pos.get("initial_sl", 0.0) or pos.get("sl_price", 0.0) or 0.0)
+                            planned_r_dist = abs(entry - initial_sl) if (entry > 0 and initial_sl > 0) else 0.0
+
                             if p_risk <= 0.0 and entry > 0 and cnt > 0:
-                                sl_init = float(pos.get("sl_price", 0.0) or 0.0)
-                                if sl_init > 0:
-                                    p_risk = cnt * abs(entry - sl_init)
-                            if p_risk > 0 and cnt > 0 and entry > 0:
+                                if planned_r_dist > 0:
+                                    p_risk = cnt * planned_r_dist
+
+                            if (planned_r_dist > 0 or p_risk > 0) and cnt > 0 and entry > 0:
                                 h_p = float(pos.get("highest_price", entry) or entry)
                                 l_p = float(pos.get("lowest_price", entry) or entry)
                                 peak_diff = (h_p - entry) if pos_dir == "LONG" else (entry - l_p)
-                                cur_mfe_r = round(max(0.0, (peak_diff * cnt) / p_risk), 4)
+                                cur_mfe_r = round(max(0.0, peak_diff / planned_r_dist), 4) if planned_r_dist > 0 else round(max(0.0, (peak_diff * cnt) / p_risk), 4)
                                 if cur_mfe_r > float(pos.get("max_favorable_excursion_r", 0.0) or 0.0):
                                     pos["max_favorable_excursion_r"] = cur_mfe_r
 
@@ -6882,28 +6955,55 @@ class NadoTradingService(BaseTradingService):
                                 half_risk_r = float(pos.get("half_risk_activation_r") or 0.75)
                                 be_trigger_r = float(pos.get("be_activation_r") or 1.15)
                                 prot_st = str(pos.get("protection_state") or "").upper()
-                                if (
-                                    cur_mfe_r >= be_trigger_r
-                                    and not pos.get("be_moved")
-                                    and not pos.get("is_closing")
-                                    and prot_st not in ("BREAK_EVEN", "SOFTWARE_BREAK_EVEN", "TRAILING", "PENDING_BREAK_EVEN")
-                                ):
-                                    pos["be_moved"] = True
-                                    pos["protection_state"] = "PENDING_BREAK_EVEN"
-                                    self._save_positions()
-                                    asyncio.create_task(self.update_stop_loss_to_be(symbol))
-                                elif (
-                                    cur_mfe_r >= half_risk_r
-                                    and cur_mfe_r < be_trigger_r
-                                    and not pos.get("half_risk_moved")
-                                    and not pos.get("be_moved")
-                                    and not pos.get("is_closing")
-                                    and prot_st not in ("HALF_RISK_LOCK", "BREAK_EVEN", "SOFTWARE_BREAK_EVEN", "TRAILING", "PENDING_BREAK_EVEN")
-                                ):
-                                    pos["half_risk_moved"] = True
-                                    pos["protection_state"] = "HALF_RISK_LOCK"
-                                    self._save_positions()
-                                    asyncio.create_task(self.update_stop_loss_half_risk(symbol))
+                                has_pending_tp1 = bool(pos.get("has_pending_tp1") or (isinstance(pos.get("partial_tp_plan"), list) and any(not t.get("filled") for t in pos["partial_tp_plan"] if t.get("tier") == 1)))
+
+                                if not hasattr(self, "_sl_update_in_flight"):
+                                    self._sl_update_in_flight = set()
+
+                                if symbol not in self._sl_update_in_flight:
+                                    if (
+                                        cur_mfe_r >= be_trigger_r
+                                        and not pos.get("be_moved")
+                                        and not pos.get("is_closing")
+                                        and not has_pending_tp1
+                                        and prot_st not in ("BREAK_EVEN", "SOFTWARE_BREAK_EVEN", "TRAILING")
+                                    ):
+                                        async def _do_be_update(s=symbol):
+                                            self._sl_update_in_flight.add(s)
+                                            try:
+                                                ok = await self.update_stop_loss_to_be(s)
+                                                p = self.active_positions.get(s) or self.active_positions.get(s.split('-')[0].upper())
+                                                if ok and p:
+                                                    p["be_moved"] = True
+                                                    p["protection_state"] = "BREAK_EVEN"
+                                                    self._save_positions()
+                                            except Exception as be_err:
+                                                logger.error(f"[NadoTradingService] ❌ Exception moving SL to BE for {s}: {be_err}")
+                                            finally:
+                                                self._sl_update_in_flight.discard(s)
+                                        asyncio.create_task(_do_be_update())
+                                    elif (
+                                        cur_mfe_r >= half_risk_r
+                                        and cur_mfe_r < be_trigger_r
+                                        and not pos.get("half_risk_moved")
+                                        and not pos.get("be_moved")
+                                        and not pos.get("is_closing")
+                                        and prot_st not in ("HALF_RISK_LOCK", "BREAK_EVEN", "SOFTWARE_BREAK_EVEN", "TRAILING")
+                                    ):
+                                        async def _do_hr_update(s=symbol):
+                                            self._sl_update_in_flight.add(s)
+                                            try:
+                                                ok = await self.update_stop_loss_half_risk(s)
+                                                p = self.active_positions.get(s) or self.active_positions.get(s.split('-')[0].upper())
+                                                if ok and p:
+                                                    p["half_risk_moved"] = True
+                                                    p["protection_state"] = "HALF_RISK_LOCK"
+                                                    self._save_positions()
+                                            except Exception as hr_err:
+                                                logger.error(f"[NadoTradingService] ❌ Exception moving SL to Half Risk for {s}: {hr_err}")
+                                            finally:
+                                                self._sl_update_in_flight.discard(s)
+                                        asyncio.create_task(_do_hr_update())
 
                             # Software SL/TP Trigger Check (ALWAYS ACTIVE as a safety net)
                             # We check this regardless of sl_digest to cover exchange failures, dropped orders, or replacement windows
@@ -7007,12 +7107,24 @@ class NadoTradingService(BaseTradingService):
 
                                     p_dict["close_reason"] = reason_tag
                                     p_dict["assumed_exit_price"] = cur_p
-                                    lock = self._get_position_lock(sym)
-                                    async with lock:
-                                        if sym not in self.active_positions and sym.split('-')[0].upper() not in self.active_positions:
-                                            logger.info(f"[NadoTradingService] ℹ️ Position {sym} already closed or removed from active positions. Skipping Fast Monitor close.")
-                                            return
-                                        success, pnl = await self.force_close_position(sym, bypass_check=True, exit_reason=reason_tag)
+                                    success = False
+                                    pnl = 0.0
+                                    try:
+                                        lock = self._get_position_lock(sym)
+                                        async with lock:
+                                            if sym not in self.active_positions and sym.split('-')[0].upper() not in self.active_positions:
+                                                logger.info(f"[NadoTradingService] ℹ️ Position {sym} already closed or removed from active positions. Skipping Fast Monitor close.")
+                                                return
+                                            success, pnl = await self.force_close_position(sym, bypass_check=True, exit_reason=reason_tag)
+                                    except Exception as fc_err:
+                                        logger.error(f"[NadoTradingService] ❌ Exception in force_close_position for {sym}: {fc_err}")
+                                        success = False
+                                    finally:
+                                        if not success:
+                                            target_pos = self.active_positions.get(sym) or self.active_positions.get(sym.split('-')[0].upper())
+                                            if target_pos:
+                                                target_pos["is_closing"] = False
+                                                logger.warning(f"[NadoTradingService] ⚠️ Reset is_closing=False for {sym} after failed Fast Monitor close attempt.")
                                     if success:
                                         base_sym = sym.split('-')[0].upper()
                                         canonical_sym = f"{base_sym}-USD"

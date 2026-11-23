@@ -32,9 +32,47 @@ class DeterministicGuard:
         if dir_clean == "LONG":
             tp_dist = tp_price - snapshot_price
             drift_to_tp_ratio = (live_price - snapshot_price) / tp_dist if tp_dist > 0 else 0.0
+
+            # Adverse drift & SL breach check: do not shift SL into thin air
+            sl_dist = snapshot_price - sl_price
+            if sl_dist > 0:
+                if live_price <= sl_price:
+                    msg = (
+                        f"[PriceDriftGuard] 🚫 ENTRY_CANCELLED_ADVERSE_DRIFT: {symbol} (LONG) "
+                        f"live price ({live_price}) breached SL ({sl_price})."
+                    )
+                    return False, snapshot_price, tp_price, sl_price, msg
+                adverse_drift = snapshot_price - live_price
+                drift_to_sl_ratio = adverse_drift / sl_dist
+                if drift_to_sl_ratio > 0.50:
+                    msg = (
+                        f"[PriceDriftGuard] 🚫 ENTRY_CANCELLED_ADVERSE_DRIFT: {symbol} (LONG) "
+                        f"live price drifted {drift_to_sl_ratio*100:.1f}% towards SL ({snapshot_price} -> {live_price}). "
+                        f"Adverse drift exceeds 50% threshold."
+                    )
+                    return False, snapshot_price, tp_price, sl_price, msg
         elif dir_clean == "SHORT":
             tp_dist = snapshot_price - tp_price
             drift_to_tp_ratio = (snapshot_price - live_price) / tp_dist if tp_dist > 0 else 0.0
+
+            # Adverse drift & SL breach check: do not shift SL into thin air
+            sl_dist = sl_price - snapshot_price
+            if sl_dist > 0:
+                if live_price >= sl_price:
+                    msg = (
+                        f"[PriceDriftGuard] 🚫 ENTRY_CANCELLED_ADVERSE_DRIFT: {symbol} (SHORT) "
+                        f"live price ({live_price}) breached SL ({sl_price})."
+                    )
+                    return False, snapshot_price, tp_price, sl_price, msg
+                adverse_drift = live_price - snapshot_price
+                drift_to_sl_ratio = adverse_drift / sl_dist
+                if drift_to_sl_ratio > 0.50:
+                    msg = (
+                        f"[PriceDriftGuard] 🚫 ENTRY_CANCELLED_ADVERSE_DRIFT: {symbol} (SHORT) "
+                        f"live price drifted {drift_to_sl_ratio*100:.1f}% towards SL ({snapshot_price} -> {live_price}). "
+                        f"Adverse drift exceeds 50% threshold."
+                    )
+                    return False, snapshot_price, tp_price, sl_price, msg
         else:
             return True, live_price, tp_price, sl_price, f"[PriceDriftGuard] Non-directional {direction} for {symbol}"
 
@@ -475,17 +513,23 @@ class DeterministicGuard:
         c_open = _safe_float(last_candle.get("open") if isinstance(last_candle, dict) else indicators.get("candle_open"), cur_px)
         c_close = _safe_float(last_candle.get("close") if isinstance(last_candle, dict) else indicators.get("last_closed_candle_close", cur_px), cur_px)
 
-        # Check Higher Low (HL) / Lower High (LH)
+        # Check Higher Low (HL) / Lower High (LH) strictly on closed candles (exclude forming candle[-1])
         has_hl = bool(indicators.get("higher_low") or indicators.get("hl"))
         has_lh = bool(indicators.get("lower_high") or indicators.get("lh"))
-        if not has_hl and len(candles) >= 3:
-            lows = [_safe_float(c.get("low")) for c in candles[-5:] if isinstance(c, dict) and c.get("low")]
+        closed_candles = candles[:-1] if (isinstance(candles, list) and len(candles) > 1) else (candles if isinstance(candles, list) else [])
+        if not has_hl and len(closed_candles) >= 2:
+            lows = [_safe_float(c.get("low")) for c in closed_candles[-5:] if isinstance(c, dict) and c.get("low")]
             if len(lows) >= 2 and lows[-1] > lows[-2]:
                 has_hl = True
-        if not has_lh and len(candles) >= 3:
-            highs = [_safe_float(c.get("high")) for c in candles[-5:] if isinstance(c, dict) and c.get("high")]
+        if not has_lh and len(closed_candles) >= 2:
+            highs = [_safe_float(c.get("high")) for c in closed_candles[-5:] if isinstance(c, dict) and c.get("high")]
             if len(highs) >= 2 and highs[-1] < highs[-2]:
                 has_lh = True
+
+        # Exclude inside-bars (compression where both has_hl and has_lh hold simultaneously)
+        if has_hl and has_lh:
+            has_hl = False
+            has_lh = False
 
         # ══════════════════════════════════════════════════════════════════════════
         # Condition 1: Dynamic Mean Reclaim / Breakdown

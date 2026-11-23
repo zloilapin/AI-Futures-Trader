@@ -319,6 +319,7 @@ class StrategyRouter:
         indicators = market_data.get("indicators") or {}
         mtf_alignment = mtf_data.get("mtf_alignment") or indicators.get("mtf_alignment")
         trend_1h = str(mtf_data.get("trend_1h") or indicators.get("trend_1h") or "").upper()
+        trend_4h = str(mtf_data.get("trend_4h") or indicators.get("trend_4h") or "").upper()
         
         bb_position_pct = _safe_float(indicators.get("bb_position_pct", indicators.get("bb_pos")), 50.0)
         adx_14 = _safe_float(indicators.get("adx_14", indicators.get("adx")), 0.0)
@@ -568,37 +569,6 @@ class StrategyRouter:
                 f"PULLBACK_RETEST {retest_dir}: Цена достигла целевой зоны отката EMA-20, структура отскока подтверждена."
             )
 
-        # Module B: Reversal Flip (CHoCH / U-Turn Direction Flip)
-        ind_report = next((r for r in valid_reports if r.get("agent_name") == "Indicator_Agent"), {})
-        ind_signal = str(ind_report.get("signal", "")).upper()
-        c_conf = _safe_float(candle_report.get("confidence"), 0.0)
-        i_conf = _safe_float(ind_report.get("confidence"), 0.0)
-
-        candle_bull_60 = candle_signal in ["BULLISH", "LONG", "BUY"] and c_conf >= 60.0
-        ind_bull_60 = ind_signal in ["BULLISH", "LONG", "BUY"] and i_conf >= 60.0
-        candle_bear_60 = candle_signal in ["BEARISH", "SHORT", "SELL"] and c_conf >= 60.0
-        ind_bear_60 = ind_signal in ["BEARISH", "SHORT", "SELL"] and i_conf >= 60.0
-
-        bullish_flip_eligible = is_bullish_reversal and (tech_bulls >= 2) and (candle_bull_60 or ind_bull_60)
-        bearish_flip_eligible = is_bearish_reversal and (tech_bears >= 2) and (candle_bear_60 or ind_bear_60)
-
-        if bullish_flip_eligible:
-            return StrategyProfile(
-                True,
-                "REVERSAL_TREND_SHIFT",
-                "LONG",
-                f"REVERSAL_FLIP (Bullish CHoCH / U-Turn): {reversal_state.get('reversal_reason')}. Слом структуры вверх, аналитики {tech_bulls} vs {tech_bears}.",
-                action_size_mult=0.70
-            )
-        elif bearish_flip_eligible:
-            return StrategyProfile(
-                True,
-                "REVERSAL_TREND_SHIFT",
-                "SHORT",
-                f"REVERSAL_FLIP (Bearish CHoCH / Inverse U-Turn): {reversal_state.get('reversal_reason')}. Слом структуры вниз, аналитики {tech_bears} vs {tech_bulls}.",
-                action_size_mult=0.70
-            )
-
         regime_info = (macro_cache.get("regime_verdict") or macro_cache.get("regime_info") or {}) if isinstance(macro_cache, dict) else {}
         range_score = _safe_float(regime_info.get("range_score"), 0.0)
         vol_score = _safe_float(regime_info.get("vol_score"), 10.0)
@@ -737,6 +707,56 @@ class StrategyRouter:
                 "RANGE_CHOPPY_VETO",
                 "NEUTRAL",
                 f"ОТКЛОНЕН (Анти-распил: Макро-режим {detected_regime} при ANTI_BOT_MODE=False без подтвержденного пробоя. Все стратегии заблокированы для защиты капитала)."
+            )
+
+        # Module B: Reversal Flip (CHoCH / U-Turn Direction Flip)
+        # Evaluated strictly AFTER Chop Pre-Guard to honor RANGE_CHOPPY_VETO and low ADX
+        ind_report = next((r for r in valid_reports if r.get("agent_name") == "Indicator_Agent"), {})
+        ind_signal = str(ind_report.get("signal", "")).upper()
+        c_conf = _safe_float(candle_report.get("confidence"), 0.0)
+        i_conf = _safe_float(ind_report.get("confidence"), 0.0)
+
+        candle_bull_60 = candle_signal in ["BULLISH", "LONG", "BUY"] and c_conf >= 60.0
+        ind_bull_60 = ind_signal in ["BULLISH", "LONG", "BUY"] and i_conf >= 60.0
+        candle_bear_60 = candle_signal in ["BEARISH", "SHORT", "SELL"] and c_conf >= 60.0
+        ind_bear_60 = ind_signal in ["BEARISH", "SHORT", "SELL"] and i_conf >= 60.0
+
+        # Must be genuine countertrend (not when 1H and 4H are already aligned in trade direction)
+        is_countertrend_long = not (trend_1h == "BULLISH" and trend_4h == "BULLISH")
+        is_countertrend_short = not (trend_1h == "BEARISH" and trend_4h == "BEARISH")
+        is_low_adx = (0.0 < adx_14 < 20.0) and not is_vol_explosion
+        has_reversal_momentum = not is_low_adx
+
+        bullish_flip_eligible = (
+            is_bullish_reversal 
+            and (tech_bulls >= 2) 
+            and (candle_bull_60 or ind_bull_60)
+            and is_countertrend_long
+            and has_reversal_momentum
+        )
+        bearish_flip_eligible = (
+            is_bearish_reversal 
+            and (tech_bears >= 2) 
+            and (candle_bear_60 or ind_bear_60)
+            and is_countertrend_short
+            and has_reversal_momentum
+        )
+
+        if bullish_flip_eligible:
+            return StrategyProfile(
+                True,
+                "REVERSAL_TREND_SHIFT",
+                "LONG",
+                f"REVERSAL_FLIP (Bullish CHoCH / U-Turn): {reversal_state.get('reversal_reason')}. Слом структуры вверх, аналитики {tech_bulls} vs {tech_bears}.",
+                action_size_mult=0.70
+            )
+        elif bearish_flip_eligible:
+            return StrategyProfile(
+                True,
+                "REVERSAL_TREND_SHIFT",
+                "SHORT",
+                f"REVERSAL_FLIP (Bearish CHoCH / Inverse U-Turn): {reversal_state.get('reversal_reason')}. Слом структуры вниз, аналитики {tech_bears} vs {tech_bulls}.",
+                action_size_mult=0.70
             )
 
         # 3. Volatility Momentum (Scalping - ONLY permitted if ALLOW_FORBIDDEN_STRATEGIES=True)

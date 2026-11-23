@@ -85,7 +85,7 @@ def get_normalized_atr_pct(market_data: Optional[Dict[str, Any]], entry_price: f
     indicators = market_data.get("indicators") or {}
     if isinstance(indicators, dict):
         # Explicit percentage field in indicators
-        for k in ("atr_1h_pct", "atr_pct"):
+        for k in ("atr_1h_pct",):
             val = indicators.get(k)
             if val is not None:
                 try:
