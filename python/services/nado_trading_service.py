@@ -206,10 +206,94 @@ class NadoTradingService(BaseTradingService):
             logger.error(f"[NadoTradingService] ❌ Failed to init Nado SDK: {e}")
             self.is_connected = False
 
+    def _get_shadow_equity_state(self) -> Dict[str, Any]:
+        """
+        Loads and returns shadow virtual equity state from data/memory/shadow_equity.json.
+        If file does not exist or base_equity != config.SHADOW_VIRTUAL_EQUITY_USD, auto-resets.
+        """
+        from core.state_store import StateStore
+        config_equity = float(getattr(config, "SHADOW_VIRTUAL_EQUITY_USD", 0.0) or 0.0)
+        state_file = "data/memory/shadow_equity.json"
+        data = StateStore.load(state_file)
+
+        need_reset = False
+        if not isinstance(data, dict) or "base_equity" not in data:
+            need_reset = True
+        else:
+            base_eq = float(data.get("base_equity", 0.0) or 0.0)
+            if abs(base_eq - config_equity) > 1e-4:
+                need_reset = True
+
+        if need_reset:
+            data = {
+                "base_equity": config_equity,
+                "current_equity": config_equity,
+                "realized_pnl_usd": 0.0,
+                "updated_at": time.time()
+            }
+            StateStore.save(state_file, data)
+            logger.info(f"[NadoTradingService] 🔄 Initialized/Reset shadow equity state to ${config_equity:.2f}")
+
+        return data
+
+    def _update_shadow_equity_pnl(self, net_pnl_usd: float) -> None:
+        """
+        Updates shadow virtual equity by adding closed trade net PnL (in SHADOW_MODE only).
+        """
+        if not getattr(config, "SHADOW_MODE", False):
+            return
+        if float(getattr(config, "SHADOW_VIRTUAL_EQUITY_USD", 0.0) or 0.0) <= 0:
+            return
+
+        from core.state_store import StateStore
+        state_file = "data/memory/shadow_equity.json"
+        state = self._get_shadow_equity_state()
+
+        state["current_equity"] = round(float(state.get("current_equity", 0.0)) + float(net_pnl_usd), 4)
+        state["realized_pnl_usd"] = round(float(state.get("realized_pnl_usd", 0.0)) + float(net_pnl_usd), 4)
+        state["updated_at"] = time.time()
+        StateStore.save(state_file, state)
+        logger.info(
+            f"[NadoTradingService] 👻 [SHADOW MODE] Updated virtual equity: "
+            f"net_pnl=${net_pnl_usd:.2f} -> current_equity=${state['current_equity']:.2f} "
+            f"(realized_pnl=${state['realized_pnl_usd']:.2f})"
+        )
+
     async def get_portfolio_summary(self, bypass_cache: bool = False) -> Dict[str, Any]:
         """Returns the current portfolio balance from Nado (deduplicated with 15s cache)."""
         if not self.is_connected or not self.default_subaccount_id:
-            return {"total_usd": 0.0, "current_balance": 0.0, "balance": 0.0, "margin_used": 0.0, "free_margin": 0.0, "pnl": 0.0}
+            if getattr(config, "SHADOW_MODE", False) and float(getattr(config, "SHADOW_VIRTUAL_EQUITY_USD", 0.0) or 0.0) > 0:
+                shadow_state = self._get_shadow_equity_state()
+                cur_equity = float(shadow_state.get("current_equity", 0.0))
+                return {
+                    "total_usd": round(cur_equity, 2),
+                    "current_balance": round(cur_equity, 2),
+                    "balance": round(cur_equity, 2),
+                    "equity": round(cur_equity, 2),
+                    "spot_balance": round(cur_equity, 2),
+                    "spot_usdc": round(cur_equity, 2),
+                    "available_margin": round(cur_equity, 2),
+                    "free_margin": round(cur_equity, 2),
+                    "margin_used": 0.0,
+                    "used_margin": 0.0,
+                    "pnl": 0.0,
+                    "unrealized_pnl_usd": 0.0,
+                    "active_positions_count": 0,
+                    "win_count": self.win_count,
+                    "loss_count": self.loss_count,
+                    "initial_balance": round(float(shadow_state.get("base_equity", cur_equity)), 2),
+                    "peak_balance": round(cur_equity, 2),
+                    "peak_balance_usd": round(cur_equity, 2),
+                    "max_drawdown_pct": 0.0,
+                    "max_drawdown_usd": 0.0,
+                    "drawdown_from_peak_pct": 0.0,
+                    "daily_pnl_usd": 0.0,
+                    "daily_pnl_pct": 0.0,
+                    "daily_drawdown_pct": 0.0,
+                    "daily_trades_count": 0,
+                    "total_pnl_usd": round(float(shadow_state.get("realized_pnl_usd", 0.0)), 2),
+                }
+            return {"total_usd": 0.0, "current_balance": 0.0, "balance": 0.0, "equity": 0.0, "spot_balance": 0.0, "spot_usdc": 0.0, "margin_used": 0.0, "free_margin": 0.0, "pnl": 0.0}
         
         import time
         now_ts = time.time()
@@ -254,9 +338,32 @@ class NadoTradingService(BaseTradingService):
             positions = await self.get_active_positions()
             active_count = len(positions)
             pnl = sum(p.get("pnl", 0.0) for p in positions)
-            
+
+            # Virtual Shadow Equity Override (SHADOW_MODE only)
+            if getattr(config, "SHADOW_MODE", False) and float(getattr(config, "SHADOW_VIRTUAL_EQUITY_USD", 0.0) or 0.0) > 0:
+                shadow_state = self._get_shadow_equity_state()
+                spot_usdc = float(shadow_state.get("current_equity", 0.0))
+                shadow_margin_used = 0.0
+                for p in positions:
+                    p_notional = float(p.get("notional_usd") or (float(p.get("contracts", 0.0)) * float(p.get("entry_price", 0.0))))
+                    p_lev = max(1.0, float(p.get("leverage", 10.0) or 10.0))
+                    shadow_margin_used += p_notional / p_lev
+                margin_used = shadow_margin_used
+                free_margin = max(0.0, spot_usdc + pnl - margin_used)
+                maint_health = free_margin
+                maint_liabilities = margin_used
+
+                base_eq = float(shadow_state.get("base_equity", spot_usdc))
+                if getattr(self, "_last_shadow_base", None) != base_eq or self._initial_balance is None or abs(self._initial_balance - base_eq) > 1e-4:
+                    self._initial_balance = base_eq
+                    self._daily_start_balance = spot_usdc
+                    self._peak_balance = max(base_eq, spot_usdc)
+                    self._last_shadow_base = base_eq
+                    self._save_state()
+
             equity = spot_usdc + pnl
             self._last_equity = equity
+            self.total_balance = equity
                         
             if self._initial_balance is None and equity > 0:
                 self._initial_balance = equity
@@ -408,7 +515,7 @@ class NadoTradingService(BaseTradingService):
             return res_summary
         except Exception as e:
             logger.error(f"[NadoTradingService] ⚠️ Failed to get portfolio summary: {e}")
-            return {"total_usd": 0.0, "current_balance": 0.0, "balance": 0.0, "margin_used": 0.0, "free_margin": 0.0, "pnl": 0.0}
+            return {"total_usd": 0.0, "current_balance": 0.0, "balance": 0.0, "equity": 0.0, "spot_balance": 0.0, "spot_usdc": 0.0, "margin_used": 0.0, "free_margin": 0.0, "pnl": 0.0}
 
     async def get_active_positions(self, bypass_cache: bool = False) -> List[Dict[str, Any]]:
         """Returns active open positions from Nado."""
@@ -948,7 +1055,7 @@ class NadoTradingService(BaseTradingService):
                         eff_hard_max = float(raw_hard_max) if raw_hard_max else float(approved_risk_usd)
                         if eff_hard_max <= 0:
                             tot_bal = float(getattr(self, "total_balance", 0.0) or 0.0)
-                            eff_hard_max = min(0.0215 * tot_bal, 2.00) if tot_bal > 0 else float(approved_risk_usd)
+                            eff_hard_max = (0.0215 * tot_bal) if tot_bal > 0 else float(approved_risk_usd)
 
                         if bumped_risk > eff_hard_max:
                             logger.error(
@@ -1293,7 +1400,7 @@ class NadoTradingService(BaseTradingService):
                                     eff_hard_max = float(raw_hard_max) if raw_hard_max else float(approved_risk_usd)
                                     if eff_hard_max <= 0:
                                         tot_bal = float(getattr(self, "total_balance", 0.0) or 0.0)
-                                        eff_hard_max = min(0.0215 * tot_bal, 2.00) if tot_bal > 0 else float(approved_risk_usd)
+                                        eff_hard_max = (0.0215 * tot_bal) if tot_bal > 0 else float(approved_risk_usd)
 
                                     if bumped_risk > eff_hard_max:
                                         logger.error(
@@ -1543,7 +1650,7 @@ class NadoTradingService(BaseTradingService):
                                             eff_hard_max = float(raw_hard_max) if raw_hard_max else float(approved_risk_usd)
                                             if eff_hard_max <= 0:
                                                 tot_bal = float(getattr(self, "total_balance", 0.0) or 0.0)
-                                                eff_hard_max = min(0.0215 * tot_bal, 2.00) if tot_bal > 0 else float(approved_risk_usd)
+                                                eff_hard_max = (0.0215 * tot_bal) if tot_bal > 0 else float(approved_risk_usd)
 
                                             if bumped_risk > eff_hard_max:
                                                 logger.error(
@@ -3870,6 +3977,7 @@ class NadoTradingService(BaseTradingService):
             )
             del self.active_positions[canonical_sym]
             self._save_state()
+            self._update_shadow_equity_pnl(net_pnl)
             return True, pnl
 
         try:
@@ -4361,11 +4469,13 @@ class NadoTradingService(BaseTradingService):
         if getattr(config, "SHADOW_MODE", False):
             realized_pnl = (current_price - entry_price) * contracts_to_close if direction == "LONG" else (entry_price - current_price) * contracts_to_close
             fee_usd = contracts_to_close * current_price * 0.0005
+            net_pnl = realized_pnl - fee_usd
             mock_digest = f"0xshadow_tp_{int(time.time()*1000):x}"
             logger.info(
                 f"[NadoTradingService] 👻 [SHADOW MODE] Simulated partial close for {symbol}: "
                 f"closed {contracts_to_close:.4f} at ${current_price:.4f} (Realized PnL: ${realized_pnl:.2f})"
             )
+            self._update_shadow_equity_pnl(net_pnl)
             return PartialCloseResult(
                 success=True,
                 digest=mock_digest,

@@ -28,6 +28,10 @@ class Settings(BaseSettings):
     INK_PRIVATE_KEY: SecretStr = Field(default=SecretStr(""))
     NADO_NETWORK: Literal["TESTNET", "MAINNET"] = Field(default="TESTNET")
     SHADOW_MODE: bool = Field(default=False, description="Simulate execution without sending on-chain transactions")
+    SHADOW_VIRTUAL_EQUITY_USD: float = Field(
+        default=0.0,
+        description="Virtual starting equity in USD for SHADOW_MODE simulation (0.0 = use live exchange balance)"
+    )
     ANTI_BOT_MODE: bool = Field(
         default=False,
         description="Predator / Anti-Bot Mode targeting bots at Bollinger/Donchian extremes"

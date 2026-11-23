@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, AsyncMock, patch
 from core.deterministic_guard import DeterministicGuard
 from core.strategy_router import StrategyRouter, StrategyProfile
 from agents.sentinel_agent import SentinelAgent
+from agents.risk_manager import RiskManager
 from core.pipeline import Pipeline
 from services.nado_trading_service import NadoTradingService
 
@@ -677,4 +678,122 @@ def test_retest_not_vetoed_by_pullback_candle_without_structural_break():
         profile="BALANCED"
     )
     assert profile_broken.strategy_mode == "STRUCTURAL_REVERSAL_VETO"
+
+
+# ==============================================================================
+# TEST 11: Virtual shadow equity ($120.0) & percentage 1R scaling (ENTER & REDUCE_SIZE)
+# ==============================================================================
+
+@pytest.mark.asyncio
+async def test_shadow_mode_virtual_equity_scaling(monkeypatch, tmp_path):
+    """
+    Test 11: When SHADOW_MODE=true and SHADOW_VIRTUAL_EQUITY_USD=120.0,
+    get_portfolio_summary returns $120.00, and RiskManager evaluates
+    REDUCE_SIZE cap as $1.80 (1.50%) and ENTER cap as $2.58 (2.15%).
+    """
+    monkeypatch.setattr("core.config.config.SHADOW_MODE", True)
+    monkeypatch.setattr("core.config.config.SHADOW_VIRTUAL_EQUITY_USD", 120.0)
+
+    from core.state_store import StateStore
+
+    service = object.__new__(NadoTradingService)
+    service.is_connected = False
+    service.default_subaccount_id = None
+    service.win_count = 0
+    service.loss_count = 0
+    service.active_positions = {}
+
+    monkeypatch.setattr(StateStore, "load", lambda p, default=None: (
+        {"base_equity": 120.0, "current_equity": 120.0, "realized_pnl_usd": 0.0}
+        if "shadow_equity" in str(p) else default
+    ))
+    monkeypatch.setattr(StateStore, "save", lambda p, d: None)
+
+    summary = await service.get_portfolio_summary()
+    assert summary["total_usd"] == 120.0
+    assert summary["equity"] == 120.0
+    assert summary["spot_balance"] == 120.0
+    assert summary["available_margin"] == 120.0
+
+    # Risk Manager sizing verification
+    rm = RiskManager(logger=MagicMock(), llm_client=MagicMock())
+    market_data = {
+        "price_data": {"current_price": 100.0},
+        "indicators": {"atr_14": 1.0},
+        "derivatives_data": {"min_notional": 100.0, "taker_fee_pct": 0.0005, "step_size": 0.01},
+        "order_book_data": {"spread_pct": 0.0002}
+    }
+    portfolio_data = {
+        "total_balance": summary["total_usd"],
+        "available_margin": summary["available_margin"],
+        "active_positions": {},
+        "recent_streak": ["WIN"],
+        "daily_drawdown_pct": 0.0,
+        "win_rate": 60.0,
+        "payoff_ratio": 1.5,
+        "total_trades": 10
+    }
+
+    # Case A: ENTER -> hard cap must be exactly 0.0215 * 120.0 = $2.58
+    ceo_enter = {
+        "action": "ENTER",
+        "trade_action": "ENTER",
+        "decision": "LONG",
+        "conviction": 80,
+        "entry_price": 100.0,
+        "sl_price": 99.0, # 1% SL -> $100 notional * 1% = $1.00 risk <= $2.58
+        "tp_price": 103.0,
+        "strategy_mode": "TREND_FOLLOWING",
+        "symbol": "SOL-USD"
+    }
+    res_enter = await rm.analyze(
+        ceo_decision=ceo_enter,
+        portfolio_data=portfolio_data,
+        market_data=market_data,
+        effective_profile="BALANCED",
+        strategy_mode="TREND_FOLLOWING",
+        macro_regime="TRENDING"
+    )
+    assert res_enter["hard_max_risk_usd"] == pytest.approx(2.58, abs=1e-3)
+
+    # Case B: REDUCE_SIZE -> hard cap must be exactly 0.0150 * 120.0 = $1.80
+    ceo_reduce = dict(ceo_enter)
+    ceo_reduce["action"] = "REDUCE_SIZE"
+    ceo_reduce["trade_action"] = "REDUCE_SIZE"
+    ceo_reduce["sl_price"] = 99.5
+    market_data_reduce = dict(market_data)
+    market_data_reduce["indicators"] = {"atr_14": 0.4}
+    res_reduce = await rm.analyze(
+        ceo_decision=ceo_reduce,
+        portfolio_data=portfolio_data,
+        market_data=market_data_reduce,
+        effective_profile="BALANCED",
+        strategy_mode="TREND_FOLLOWING",
+        macro_regime="TRENDING"
+    )
+    assert res_reduce["hard_max_risk_usd"] == pytest.approx(1.80, abs=1e-3)
+
+
+# ==============================================================================
+# TEST 12: Virtual shadow equity ignored in live mode (SHADOW_MODE=false)
+# ==============================================================================
+
+@pytest.mark.asyncio
+async def test_shadow_virtual_equity_ignored_in_live_mode(monkeypatch):
+    """
+    Test 12: When SHADOW_MODE=false, SHADOW_VIRTUAL_EQUITY_USD is completely ignored
+    (live on-chain balance / default is strictly enforced).
+    """
+    monkeypatch.setattr("core.config.config.SHADOW_MODE", False)
+    monkeypatch.setattr("core.config.config.SHADOW_VIRTUAL_EQUITY_USD", 120.0)
+
+    service = object.__new__(NadoTradingService)
+    service.is_connected = False
+    service.default_subaccount_id = None
+
+    summary = await service.get_portfolio_summary()
+    # When disconnected and SHADOW_MODE=false, must return strictly 0.0, NOT 120.0!
+    assert summary["total_usd"] == 0.0
+    assert summary["balance"] == 0.0
+    assert summary["equity"] == 0.0
 

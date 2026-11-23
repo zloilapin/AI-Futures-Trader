@@ -816,16 +816,16 @@ class RiskManager(BaseAgent):
         total_balance = float(raw_total_balance)
 
         # INVARIANT 1: Strict Equity-Proportional 1R Ceiling (Homogeneous 1R Dollar Cap)
-        # Base target risk (ENTER): 1.75% of total equity (~$1.55 at $88 equity).
+        # Base target risk (ENTER): 1.75% of total equity (~$2.10 at $120 equity).
         # Hard maximum risk ceiling:
-        #   - ENTER: min(0.0215 * total_balance, 2.00) (strict cap at $2.00 USDC, ~$1.85-$1.90 at $88 equity).
-        #   - REDUCE_SIZE / REVERSAL_TREND_SHIFT: min(0.0150 * total_balance, 1.35) (~$1.30 USDC).
+        #   - ENTER: 2.15% of total equity ($2.58 at $120 equity).
+        #   - REDUCE_SIZE / REVERSAL_TREND_SHIFT: 1.50% of total equity ($1.80 at $120 equity).
         if trade_action == "REDUCE_SIZE" or strategy_mode == "REVERSAL_TREND_SHIFT":
             target_risk_usd = 0.0125 * total_balance
-            hard_max_risk_usd = min(0.0150 * total_balance, 1.35)
+            hard_max_risk_usd = 0.0150 * total_balance
         else:
             target_risk_usd = 0.0175 * total_balance
-            hard_max_risk_usd = min(0.0215 * total_balance, 2.00)
+            hard_max_risk_usd = 0.0215 * total_balance
             
         if not _is_finite_non_negative(raw_avail_margin):
             self.logger.warning(f"[{self.name}] ❌ INVALID MARGIN: Available margin is {raw_avail_margin}. Blocking trade.")

@@ -2782,7 +2782,7 @@ class TradingPipeline:
             portfolio_data = getattr(self, "_last_portfolio_data", {}) or {}
             tot_equity = float(portfolio_data.get("total_usd") or portfolio_data.get("total_balance") or getattr(config, "STARTING_BALANCE", 85.0) or 85.0)
             is_reduce_size = (str(strategy_mode).upper() == "REDUCE_SIZE" or "REDUCE_SIZE" in str(cand_reason).upper())
-            real_max_risk_usd = min(0.0150 * tot_equity, 1.35) if is_reduce_size else min(0.0215 * tot_equity, 2.00)
+            real_max_risk_usd = (0.0150 * tot_equity) if is_reduce_size else (0.0215 * tot_equity)
 
             p_star = solve_optimal_pullback_entry(
                 direction=decision,
