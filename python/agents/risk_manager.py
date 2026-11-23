@@ -2144,6 +2144,58 @@ class RiskManager(BaseAgent):
             step_str = f"{size_increment:.10f}".rstrip("0")
             decimals = len(step_str.split(".")[1]) if "." in step_str else 0
             contracts = round(steps * size_increment, min(decimals, 8))
+
+            # Defect 2 Fix: Quantization Risk Cap Verification (1R Homogeneity)
+            post_quant_risk = contracts * effective_loss_per_contract
+            if post_quant_risk > hard_max_risk_usd:
+                # Attempt stepping down 1 size_increment
+                stepped_down = round(contracts - size_increment, min(decimals, 8))
+                stepped_notional = round(stepped_down * execution_entry, 2)
+                stepped_risk = stepped_down * effective_loss_per_contract
+                if stepped_down > 0 and stepped_notional >= CLOB_MIN_NOTIONAL_USD and stepped_risk <= hard_max_risk_usd:
+                    contracts = stepped_down
+                    notional_usd = stepped_notional
+                    risk_amount_usd = round(stepped_risk, 2)
+                else:
+                    # Minimum exchange contract size exceeds the 1R risk cap.
+                    # Route to WAIT_FOR_PULLBACK with inverse solver P*
+                    effective_min_rr = float(min_rr_required if ('min_rr_required' in locals() and min_rr_required > 0) else profile_rules.get("min_rr", 1.40))
+                    p_star = solve_optimal_pullback_entry(
+                        direction=decision,
+                        current_price=current_price,
+                        structural_sl=sl_price,
+                        target_tp=tp_price,
+                        atr_15m=atr_14,
+                        max_sl_dist_pct=max_sl_dist_allowed,
+                        max_risk_usd=hard_max_risk_usd,
+                        min_notional_usd=CLOB_MIN_NOTIONAL_USD,
+                        min_net_rr=effective_min_rr,
+                        taker_fee_pct=taker_fee_pct if ('taker_fee_pct' in locals() and taker_fee_pct > 0) else 0.0005,
+                    )
+                    if p_star is not None:
+                        msg = (
+                            f"VETO: MIN_NOTIONAL_RISK_CAP_VETO (contracts={contracts}, notional=${contracts * execution_entry:.2f}). "
+                            f"Quantized risk ${post_quant_risk:.2f} exceeds hard risk cap ${hard_max_risk_usd:.2f}. "
+                            f"Инверсный солвер P* рассчитал цену отката ${p_star:.4f}, позволяющую открыть минимальный лот "
+                            f"без превышения лимита риска (${hard_max_risk_usd:.2f}). Маршрутизировано в WAIT_FOR_PULLBACK."
+                        )
+                        self.logger.warning(f"[{self.name}] 🚫 MIN_NOTIONAL_RISK_CAP_VETO: {msg}")
+                        return self._build_veto_result(
+                            "MIN_NOTIONAL_RISK_CAP_VETO",
+                            msg,
+                            "WAIT_FOR_PULLBACK",
+                            target_pullback_price=p_star,
+                            sl_price=sl_price,
+                            tp_price=tp_price,
+                        )
+                    else:
+                        msg = (
+                            f"VETO: MIN_NOTIONAL_RISK_CAP_VETO (contracts={contracts}, notional=${contracts * execution_entry:.2f}). "
+                            f"Quantized risk ${post_quant_risk:.2f} exceeds hard risk cap ${hard_max_risk_usd:.2f} and cannot step down."
+                        )
+                        self.logger.warning(f"[{self.name}] 🚫 MIN_NOTIONAL_RISK_CAP_VETO: {msg}")
+                        return self._build_veto_result("MIN_NOTIONAL_RISK_CAP_VETO", msg, trade_action)
+
         notional_usd = round(contracts * execution_entry, 2)
         margin_usd = round(notional_usd / effective_leverage if effective_leverage > 0 else notional_usd, 2)
         margin_pct = round((margin_usd / total_balance) * 100 if total_balance > 0 else 0, 2)
@@ -2328,6 +2380,40 @@ class RiskManager(BaseAgent):
 
         # Re-anchor risk_amount_usd to actual rounded contracts
         actual_planned_risk_usd = contracts * effective_loss_per_contract
+        if actual_planned_risk_usd > hard_max_risk_usd:
+            step_size = size_increment if size_increment > 0 else (effective_inc if 'effective_inc' in locals() else 0.001)
+            dec = decimals if 'decimals' in locals() else 8
+            stepped_down = round(contracts - step_size, min(dec, 8))
+            stepped_notional = round(stepped_down * execution_entry, 2)
+            stepped_risk = stepped_down * effective_loss_per_contract
+            if stepped_down > 0 and stepped_notional >= CLOB_MIN_NOTIONAL_USD and stepped_risk <= hard_max_risk_usd:
+                contracts = stepped_down
+                notional_usd = stepped_notional
+                actual_planned_risk_usd = stepped_risk
+            else:
+                effective_min_rr = float(min_rr_required if ('min_rr_required' in locals() and min_rr_required > 0) else profile_rules.get("min_rr", 1.40))
+                p_star = solve_optimal_pullback_entry(
+                    direction=decision,
+                    current_price=current_price,
+                    structural_sl=sl_price,
+                    target_tp=tp_price,
+                    atr_15m=atr_14,
+                    max_sl_dist_pct=max_sl_dist_allowed,
+                    max_risk_usd=hard_max_risk_usd,
+                    min_notional_usd=CLOB_MIN_NOTIONAL_USD,
+                    min_net_rr=effective_min_rr,
+                    taker_fee_pct=taker_fee_pct if ('taker_fee_pct' in locals() and taker_fee_pct > 0) else 0.0005,
+                )
+                msg = f"Re-anchored risk (${actual_planned_risk_usd:.2f}) exceeds hard cap (${hard_max_risk_usd:.2f})."
+                self.logger.warning(f"[{self.name}] 🚫 MIN_NOTIONAL_RISK_CAP_VETO: {msg}")
+                return self._build_veto_result(
+                    "MIN_NOTIONAL_RISK_CAP_VETO",
+                    msg,
+                    "WAIT_FOR_PULLBACK" if p_star is not None else trade_action,
+                    target_pullback_price=p_star,
+                    sl_price=sl_price,
+                    tp_price=tp_price,
+                )
         risk_amount_usd = round(actual_planned_risk_usd, 2)
         sl_price = round(sl_price, 6)
         tp_price = round(tp_price, 6)
@@ -2417,6 +2503,13 @@ class RiskManager(BaseAgent):
         is_software_tpsl = False
         final_reasoning = f"Math calculated based on {profile_name} profile. SL={sl_price}, TP={tp_price}, RR={rr_ratio}"
         planned_price_risk_usd = round(contracts * distance_to_sl, 2)
+
+        # Final fail-closed guard against any risk leakage above hard_max_risk_usd
+        if (risk_amount_usd > hard_max_risk_usd * 1.0001) or (planned_price_risk_usd > hard_max_risk_usd * 1.0001):
+            msg = f"Final safety invariant: risk ${risk_amount_usd:.2f} (price risk ${planned_price_risk_usd:.2f}) exceeds hard cap ${hard_max_risk_usd:.2f}"
+            self.logger.warning(f"[{self.name}] 🚫 MIN_NOTIONAL_RISK_CAP_VETO: {msg}")
+            return self._build_veto_result("MIN_NOTIONAL_RISK_CAP_VETO", msg, trade_action)
+
         return {
             "approved": True,
             "veto_category": None,

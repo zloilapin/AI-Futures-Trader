@@ -505,6 +505,18 @@ class DeterministicGuard:
         plus_di = _safe_float(indicators.get("plus_di_14") or indicators.get("di_plus"), 0.0)
         minus_di = _safe_float(indicators.get("minus_di_14") or indicators.get("di_minus"), 0.0)
 
+        # 5.5 Volatility Noise Buffer: ATR 15m
+        atr_15m = _safe_float(
+            indicators.get("atr_15m")
+            or indicators.get("atr_14")
+            or indicators.get("atr")
+            or (tf_15m.get("atr") if isinstance(tf_15m, dict) else None)
+            or symbol_data.get("atr_15m")
+            or symbol_data.get("atr_14")
+            or symbol_data.get("atr"),
+            0.0
+        )
+
         # 6. Candle checks
         last_candle = None
         if isinstance(candles, list) and len(candles) >= 1:
@@ -517,13 +529,26 @@ class DeterministicGuard:
         has_hl = bool(indicators.get("higher_low") or indicators.get("hl"))
         has_lh = bool(indicators.get("lower_high") or indicators.get("lh"))
         closed_candles = candles[:-1] if (isinstance(candles, list) and len(candles) > 1) else (candles if isinstance(candles, list) else [])
-        if not has_hl and len(closed_candles) >= 2:
-            lows = [_safe_float(c.get("low")) for c in closed_candles[-5:] if isinstance(c, dict) and c.get("low")]
-            if len(lows) >= 2 and lows[-1] > lows[-2]:
+        if not has_hl and len(closed_candles) >= 5:
+            pivots_l = []
+            for i in range(1, len(closed_candles) - 1):
+                prev_l = _safe_float(closed_candles[i-1].get("low"))
+                cur_l = _safe_float(closed_candles[i].get("low"))
+                next_l = _safe_float(closed_candles[i+1].get("low"))
+                if cur_l > 0 and cur_l < prev_l and cur_l < next_l:
+                    pivots_l.append(cur_l)
+            if len(pivots_l) >= 2 and pivots_l[-1] > pivots_l[-2]:
                 has_hl = True
-        if not has_lh and len(closed_candles) >= 2:
-            highs = [_safe_float(c.get("high")) for c in closed_candles[-5:] if isinstance(c, dict) and c.get("high")]
-            if len(highs) >= 2 and highs[-1] < highs[-2]:
+
+        if not has_lh and len(closed_candles) >= 5:
+            pivots_h = []
+            for i in range(1, len(closed_candles) - 1):
+                prev_h = _safe_float(closed_candles[i-1].get("high"))
+                cur_h = _safe_float(closed_candles[i].get("high"))
+                next_h = _safe_float(closed_candles[i+1].get("high"))
+                if cur_h > 0 and cur_h > prev_h and cur_h > next_h:
+                    pivots_h.append(cur_h)
+            if len(pivots_h) >= 2 and pivots_h[-1] < pivots_h[-2]:
                 has_lh = True
 
         # Exclude inside-bars (compression where both has_hl and has_lh hold simultaneously)
@@ -623,6 +648,22 @@ class DeterministicGuard:
         is_bullish_reversal = (bull_count >= 2)
         is_bearish_reversal = (bear_count >= 2)
 
+        # Defect 1 Fix: Guard against false structural reversal on healthy trend pullbacks to 20 EMA
+        # If there is no analyst reversal consensus (cond3 is False), a mere dip into EMA20 + box ceiling rejection
+        # must NOT be classified as a bearish reversal unless confirmed by actual structure break (has_lh or break_choch_bear)
+        # or confirmed displacement below EMA20 >= 0.35 * atr_15m.
+        if is_bearish_reversal and not cond3_bear:
+            has_real_bear_structure = bool(has_lh or break_choch_bear or (atr_15m > 0 and (ema_20_15m - cur_px) >= 0.35 * atr_15m))
+            if not has_real_bear_structure:
+                is_bearish_reversal = False
+                bear_count = min(bear_count, 1)
+
+        if is_bullish_reversal and not cond3_bull:
+            has_real_bull_structure = bool(has_hl or break_choch_bull or (atr_15m > 0 and (cur_px - ema_20_15m) >= 0.35 * atr_15m))
+            if not has_real_bull_structure:
+                is_bullish_reversal = False
+                bull_count = min(bull_count, 1)
+
         if is_bullish_reversal and is_bearish_reversal:
             if bull_count > bear_count:
                 is_bearish_reversal = False
@@ -672,7 +713,12 @@ class DeterministicGuard:
                 "macro_box_pos_pct": macro_box_pos,
                 "rsi_15m": rsi_15m,
                 "tech_bulls": bulls_58,
-                "tech_bears": bears_58
+                "tech_bears": bears_58,
+                "has_lh": has_lh,
+                "has_hl": has_hl,
+                "atr_15m": atr_15m,
+                "break_choch_bear": break_choch_bear,
+                "break_choch_bull": break_choch_bull,
             }
         }
 

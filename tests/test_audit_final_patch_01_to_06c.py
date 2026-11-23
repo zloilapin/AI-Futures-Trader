@@ -523,3 +523,158 @@ def test_purge_watchlist_on_breadth_shift_preserves_tradfi():
     assert "XAUT-USD" in pipeline._pullback_watchlist
     assert "QQQ-USD" in pipeline._pullback_watchlist
     pipeline._save_pullback_watchlist.assert_called_once()
+
+
+# ==============================================================================
+# TEST 9: Quantization risk leakage prevention (Defect 2)
+# ==============================================================================
+
+@pytest.mark.asyncio
+async def test_xaut_risk_never_leaks_above_hard_max_risk_usd_after_quantization():
+    """
+    Verifies that on high-price assets (e.g. XAUT-USD or BTC-USD) where contract quantization
+    via math.ceil could increase position size by dozens of percent, risk_amount_usd is never
+    approved above hard_max_risk_usd (1R Homogeneity).
+    If stepping down cannot satisfy both CLOB_MIN_NOTIONAL and hard_max_risk_usd,
+    it must veto with MIN_NOTIONAL_RISK_CAP_VETO and solve P*.
+    """
+    from agents.risk_manager import RiskManager
+    rm = RiskManager(MagicMock(), MagicMock())
+
+    ceo_decision = {
+        "symbol": "XAUT-USD",
+        "decision": "LONG",
+        "conviction": 80,
+        "trade_action": "ENTER",
+        "entry_price": 2700.0,
+        "sl_price": 2650.0,
+        "tp_price": 2800.0
+    }
+
+    market = {
+        "price_data": {"current_price": 2700.0},
+        "indicators": {"atr_14": 25.0, "ema_20": 2680.0},
+        "derivatives_data": {
+            "taker_fee_pct": 0.0005,
+            "funding_rate": 0.0,
+            "size_increment": 0.001,
+            "price_increment": 0.1,
+            "min_size": 0.001,
+            "min_notional": 100.0
+        }
+    }
+
+    portfolio = {
+        "total_usd": 61.0,
+        "available_margin": 61.0,
+        "daily_drawdown_pct": 0.0,
+        "recent_streak": []
+    }
+
+    verdict = await rm.analyze(
+        ceo_decision, portfolio, market,
+        effective_profile="BALANCED",
+        strategy_mode="TREND_FOLLOWING",
+        macro_regime="TRENDING"
+    )
+
+    hard_cap = float(verdict.get("hard_max_risk_usd") or 0.0)
+    if verdict.get("approved"):
+        assert hard_cap > 0.0
+        approved_risk = float(verdict.get("approved_risk_usd") or verdict.get("planned_risk_usd") or 0.0)
+        assert approved_risk <= hard_cap * 1.0001
+        assert verdict.get("notional_usd", 0.0) >= 101.0
+    else:
+        assert verdict.get("veto_category") in ("MIN_NOTIONAL_RISK_CAP_VETO", "MIN_NOTIONAL", "RISK_BUDGET_EXCEEDED")
+        if verdict.get("trade_action") == "WAIT_FOR_PULLBACK":
+            assert verdict.get("target_pullback_price") is not None
+
+
+# ==============================================================================
+# TEST 10: Retest not vetoed by pullback candle without structural break (Defect 1)
+# ==============================================================================
+
+def test_retest_not_vetoed_by_pullback_candle_without_structural_break():
+    """
+    Verifies that a healthy pullback towards 20 EMA in an uptrend (red candle in upper box)
+    does not trigger false STRUCTURAL_REVERSAL_VETO when there is no lower high (has_lh=False),
+    no CHoCH swing low breakdown, and no opposing analyst consensus.
+    Also verifies that if there IS a true structural break (has_lh=True), STRUCTURAL_REVERSAL_VETO triggers.
+    """
+    retest_market_data = {
+        "symbol": "SOL-USD",
+        "current_price": 100.1,
+        "is_pullback_retest": True,
+        "pullback_retest_direction": "LONG",
+        "price_data": {
+            "current_price": 100.1,
+            "candles": [
+                {"open": 101.0, "high": 101.5, "low": 100.0, "close": 100.1}
+            ]
+        },
+        "indicators": {
+            "current_price": 100.1,
+            "ema_20": 100.2,
+            "ema_20_15m": 100.2,
+            "ema_20_1h": 98.0,
+            "vwap": 99.0,
+            "atr_14": 1.0,
+            "atr_15m": 1.0,
+            "macro_box_pos_pct": 75.0,
+            "bb_position_pct": 60.0,
+            "rsi_15m": 47.0,
+            "lower_high": False,
+            "lh": False,
+            "higher_low": False,
+            "hl": False,
+            "swing_low_15m": 95.0,
+            "candle_open": 101.0,
+            "last_closed_candle_close": 100.1
+        },
+        "analyst_reports": []
+    }
+
+    # Step A: DeterministicGuard must NOT declare bearish reversal
+    reversal_state = DeterministicGuard.evaluate_structural_reversal_state(
+        symbol_data=retest_market_data,
+        analyst_reports=[],
+        macro_trend="BULLISH",
+        macro_regime="TRENDING"
+    )
+    assert reversal_state["is_bearish_reversal"] is False
+
+    # Step B: StrategyRouter must NOT veto with STRUCTURAL_REVERSAL_VETO
+    profile = StrategyRouter.evaluate(
+        symbol="SOL-USD",
+        market_data=retest_market_data,
+        valid_reports=[],
+        macro_cache={"BTC-USD": {"multi_timeframe": {"mtf_alignment": "FULL_ALIGNMENT", "trend_1h": "BULLISH"}},
+                     "ETH-USD": {"multi_timeframe": {"mtf_alignment": "FULL_ALIGNMENT", "trend_1h": "BULLISH"}}},
+        detected_regime="TRENDING",
+        profile="BALANCED"
+    )
+    assert profile.strategy_mode != "STRUCTURAL_REVERSAL_VETO"
+
+    # Step C: If there IS a true structural break (has_lh = True and price below 1h mean), it MUST be vetoed
+    retest_market_data["indicators"]["lower_high"] = True
+    retest_market_data["indicators"]["lh"] = True
+    retest_market_data["indicators"]["ema_20_1h"] = 101.0 # 1h mean breakdown confirms reversal
+    reversal_state_broken = DeterministicGuard.evaluate_structural_reversal_state(
+        symbol_data=retest_market_data,
+        analyst_reports=[],
+        macro_trend="BULLISH",
+        macro_regime="TRENDING"
+    )
+    assert reversal_state_broken["is_bearish_reversal"] is True
+
+    profile_broken = StrategyRouter.evaluate(
+        symbol="SOL-USD",
+        market_data=retest_market_data,
+        valid_reports=[],
+        macro_cache={"BTC-USD": {"multi_timeframe": {"mtf_alignment": "FULL_ALIGNMENT", "trend_1h": "BULLISH"}},
+                     "ETH-USD": {"multi_timeframe": {"mtf_alignment": "FULL_ALIGNMENT", "trend_1h": "BULLISH"}}},
+        detected_regime="TRENDING",
+        profile="BALANCED"
+    )
+    assert profile_broken.strategy_mode == "STRUCTURAL_REVERSAL_VETO"
+

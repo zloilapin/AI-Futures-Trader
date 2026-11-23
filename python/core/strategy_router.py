@@ -445,20 +445,29 @@ class StrategyRouter:
             ).upper()
 
             # Module B: Structural Reversal VETO against retest direction
+            # Defect 1 Fix: Do not kill legitimate 20 EMA retest if price is within normal pullback corridor,
+            # structure is intact (no opposing swing break / LH / HL), and analysts do not strongly dominate opposing.
+            ema_20 = _safe_float(indicators.get("ema_20_15m") or indicators.get("ema_20"), 0.0)
+            has_lh_flag = bool(reversal_state.get("metrics", {}).get("has_lh", False)) or bool(indicators.get("lower_high") or indicators.get("lh"))
+            has_hl_flag = bool(reversal_state.get("metrics", {}).get("has_hl", False)) or bool(indicators.get("higher_low") or indicators.get("hl"))
+            in_ema_corridor = bool(eval_atr > 0.0 and abs(current_price - ema_20) <= 0.35 * eval_atr)
+
             if retest_dir == "SHORT" and is_bullish_reversal:
-                return StrategyProfile(
-                    False,
-                    "STRUCTURAL_REVERSAL_VETO",
-                    "NEUTRAL",
-                    f"ОТКЛОНЕН (STRUCTURAL_REVERSAL_VETO: Локальный слом структуры вверх (Bullish CHoCH / U-Turn Reclaim + бычий перевес аналитиков). Шорт против разворота заблокирован: {reversal_state.get('reversal_reason')})."
-                )
+                if not (in_ema_corridor and not has_hl_flag and tech_bulls < 3):
+                    return StrategyProfile(
+                        False,
+                        "STRUCTURAL_REVERSAL_VETO",
+                        "NEUTRAL",
+                        f"ОТКЛОНЕН (STRUCTURAL_REVERSAL_VETO: Локальный слом структуры вверх (Bullish CHoCH / U-Turn Reclaim + бычий перевес аналитиков). Шорт против разворота заблокирован: {reversal_state.get('reversal_reason')})."
+                    )
             elif retest_dir == "LONG" and is_bearish_reversal:
-                return StrategyProfile(
-                    False,
-                    "STRUCTURAL_REVERSAL_VETO",
-                    "NEUTRAL",
-                    f"ОТКЛОНЕН (STRUCTURAL_REVERSAL_VETO: Локальный слом структуры вниз (Bearish CHoCH / U-Turn Breakdown + медвежий перевес аналитиков). Лонг против разворота заблокирован: {reversal_state.get('reversal_reason')})."
-                )
+                if not (in_ema_corridor and not has_lh_flag and tech_bears < 3):
+                    return StrategyProfile(
+                        False,
+                        "STRUCTURAL_REVERSAL_VETO",
+                        "NEUTRAL",
+                        f"ОТКЛОНЕН (STRUCTURAL_REVERSAL_VETO: Локальный слом структуры вниз (Bearish CHoCH / U-Turn Breakdown + медвежий перевес аналитиков). Лонг против разворота заблокирован: {reversal_state.get('reversal_reason')})."
+                    )
 
             # Regime Veto: Prohibit TREND_FOLLOWING pullback retest in RANGE_CHOPPY regime (avoid chop churn)
             if str(detected_regime or "").upper() in ["RANGE_CHOPPY", "CHOP"]:
