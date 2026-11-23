@@ -246,7 +246,12 @@ class StrategyRouter:
                 )
 
             # 2. Multi-day box floor/ceiling filter (Macro Floor/Ceiling Guard - Step 2)
-            if profile_res.strategy_mode == "TREND_FOLLOWING":
+            is_retest = bool(
+                market_data.get("is_pullback_retest")
+                or market_data.get("entry_trigger_type") == "WATCHLIST_RETEST"
+            ) if isinstance(market_data, dict) else False
+
+            if profile_res.strategy_mode == "TREND_FOLLOWING" and not is_retest:
                 macro_box_pos = float(indicators.get("macro_box_pos_pct", 50.0) or 50.0)
                 if profile_res.direction_bias == "SHORT":
                     if macro_box_pos < 32.0 and bb_pos < 38.0 and rvol < 1.6:

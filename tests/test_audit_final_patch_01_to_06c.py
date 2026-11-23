@@ -363,3 +363,163 @@ def test_reversal_flip_under_choppy_and_low_adx():
     )
     # Should route to regular TREND_FOLLOWING, NOT REVERSAL_TREND_SHIFT
     assert profile_already_bull.strategy_mode != "REVERSAL_TREND_SHIFT"
+
+
+# ==============================================================================
+# TEST 6: Macro Ceiling Guard bypassed on WATCHLIST_RETEST
+# ==============================================================================
+
+def test_macro_ceiling_guard_bypassed_on_watchlist_retest():
+    """
+    Verifies that WATCHLIST_RETEST (is_pullback_retest=True) in TRENDING at
+    Box=88.9%, BB=62.9%, RVOL=0.52 passes Macro Ceiling Guard, whereas a regular
+    market entry with the same numbers receives MACRO_BOX_CEILING_VETO.
+    """
+    reports = [
+        {"agent_name": "Bull_Agent", "signal": "BULLISH", "confidence": 75.0},
+        {"agent_name": "Order_Book_Agent", "signal": "BULLISH", "confidence": 70.0}
+    ]
+
+    base_market_data = {
+        "multi_timeframe": {
+            "mtf_alignment": "FULL_BULLISH",
+            "trend_1h": "BULLISH",
+            "trend_4h": "BULLISH"
+        },
+        "indicators": {
+            "macro_box_pos_pct": 88.9, # > 68.0%
+            "bb_position_pct": 62.9,   # > 62.0%
+            "rvol": 0.52,              # < 1.6
+            "atr_14": 0.5,
+            "adx_14": 28.0,
+            "ema_20": 62.4,
+            "rsi_14": 55.0
+        },
+        "price_data": {"current_price": 62.79}
+    }
+
+    # Case A: Regular market entry without retest flag -> Vetoed
+    data_regular = dict(base_market_data)
+    data_regular["is_pullback_retest"] = False
+    profile_regular = StrategyRouter.evaluate(
+        symbol="HYPE-USD",
+        market_data=data_regular,
+        valid_reports=reports,
+        macro_cache={},
+        detected_regime="TRENDING",
+        profile="BALANCED"
+    )
+    assert profile_regular.has_directional_signal is False
+    assert profile_regular.strategy_mode == "MACRO_BOX_CEILING_VETO"
+    assert "Macro Ceiling Guard" in profile_regular.reasoning
+
+    # Case B: WATCHLIST_RETEST (is_pullback_retest=True) -> Passes Macro Ceiling Guard
+    data_retest = dict(base_market_data)
+    data_retest["is_pullback_retest"] = True
+    profile_retest = StrategyRouter.evaluate(
+        symbol="HYPE-USD",
+        market_data=data_retest,
+        valid_reports=reports,
+        macro_cache={},
+        detected_regime="TRENDING",
+        profile="BALANCED"
+    )
+    assert profile_retest.has_directional_signal is True
+    assert profile_retest.strategy_mode == "TREND_FOLLOWING"
+    assert profile_retest.direction_bias == "LONG"
+
+
+# ==============================================================================
+# TEST 7: Cross-asset breadth noise filter (disp >= 0.40*ATR, RSI <= 44/56)
+# ==============================================================================
+
+def test_cross_asset_breadth_flush_noise_filter():
+    """
+    Verifies that micro-noise of BTC & ETH under 15m EMA-20 with RSI=47 and dist < 0.4*ATR
+    returns NEUTRAL (does not trigger BEARISH_FLUSH), while real flush (dist >= 0.4*ATR,
+    RSI <= 44, red candle) returns BEARISH_FLUSH.
+    """
+    # Case A: Micro-noise (dist < 0.40*ATR, RSI=47) -> NEUTRAL
+    noise_universe = {
+        "BTC-USD": {
+            "price_data": {"current_price": 61255.0},
+            "indicators": {
+                "current_price": 61255.0,
+                "ema_20_15m": 61260.0, # dist = 5 < 0.40 * 100 = 40
+                "atr_14": 100.0,
+                "rsi_15m": 47.0,
+                "candle_open": 61250.0,
+                "last_closed_candle_close": 61255.0 # green candle
+            }
+        },
+        "ETH-USD": {
+            "price_data": {"current_price": 1721.5},
+            "indicators": {
+                "current_price": 1721.5,
+                "ema_20_15m": 1722.5, # dist = 1.0 < 0.40 * 10 = 4.0
+                "atr_14": 10.0,
+                "rsi_15m": 47.5,
+                "candle_open": 1721.0,
+                "last_closed_candle_close": 1721.5 # green candle
+            }
+        }
+    }
+    shift_noise = Pipeline.check_cross_asset_reversal_breadth(noise_universe, macro_regime="RANGE_CHOPPY")
+    assert shift_noise == "NEUTRAL"
+
+    # Case B: Real flush (dist >= 0.40*ATR, RSI <= 44, red candle) -> BEARISH_FLUSH
+    flush_universe = {
+        "BTC-USD": {
+            "price_data": {"current_price": 60500.0},
+            "indicators": {
+                "current_price": 60500.0,
+                "ema_20_15m": 61200.0, # dist = 700 >= 0.40 * 100 = 40
+                "atr_14": 100.0,
+                "rsi_15m": 41.0, # <= 44.0
+                "candle_open": 61200.0,
+                "last_closed_candle_close": 60500.0 # red candle
+            }
+        },
+        "ETH-USD": {
+            "price_data": {"current_price": 1680.0},
+            "indicators": {
+                "current_price": 1680.0,
+                "ema_20_15m": 1720.0, # dist = 40 >= 0.40 * 10 = 4.0
+                "atr_14": 10.0,
+                "rsi_15m": 39.0, # <= 44.0
+                "candle_open": 1720.0,
+                "last_closed_candle_close": 1680.0 # red candle
+            }
+        }
+    }
+    shift_flush = Pipeline.check_cross_asset_reversal_breadth(flush_universe, macro_regime="RANGE_CHOPPY")
+    assert shift_flush == "BEARISH_FLUSH"
+
+
+# ==============================================================================
+# TEST 8: purge_watchlist_on_breadth_shift preserves TradFi assets
+# ==============================================================================
+
+def test_purge_watchlist_on_breadth_shift_preserves_tradfi():
+    """
+    Verifies that purge_watchlist_on_breadth_shift('BEARISH_FLUSH') removes crypto
+    long (SOL-USD), but preserves TradFi longs (XAUT-USD, QQQ-USD).
+    """
+    pipeline = Pipeline.__new__(Pipeline)
+    pipeline.services = MagicMock()
+    pipeline.services.logger = MagicMock()
+    pipeline._save_pullback_watchlist = MagicMock()
+
+    pipeline._pullback_watchlist = {
+        "SOL-USD": {"direction": "LONG", "target_pullback_price": 71.0},
+        "XAUT-USD": {"direction": "LONG", "target_pullback_price": 2700.0},
+        "QQQ-USD": {"direction": "LONG", "target_pullback_price": 500.0}
+    }
+
+    purged = pipeline.purge_watchlist_on_breadth_shift("BEARISH_FLUSH")
+
+    assert purged == ["SOL-USD"]
+    assert "SOL-USD" not in pipeline._pullback_watchlist
+    assert "XAUT-USD" in pipeline._pullback_watchlist
+    assert "QQQ-USD" in pipeline._pullback_watchlist
+    pipeline._save_pullback_watchlist.assert_called_once()

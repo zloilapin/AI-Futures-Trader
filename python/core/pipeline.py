@@ -2934,9 +2934,12 @@ class TradingPipeline:
             rsi = float(indicators.get("rsi_15m") or indicators.get("rsi_14") or 50.0)
             c_close = float(indicators.get("last_closed_candle_close", cur_p))
             c_open = float(indicators.get("candle_open", cur_p))
+            atr_15m = float(indicators.get("atr_14") or indicators.get("atr_15m") or indicators.get("atr") or 0.0)
 
-            bull_mom = (cur_p > ema_15m > 0.0) and ((c_close > c_open) or (rsi > 50.0))
-            bear_mom = (cur_p < ema_15m and ema_15m > 0.0) and ((c_close < c_open) or (rsi < 50.0))
+            bear_disp_ok = ((ema_15m - cur_p) >= 0.40 * atr_15m) if atr_15m > 0 else True
+            bull_disp_ok = ((cur_p - ema_15m) >= 0.40 * atr_15m) if atr_15m > 0 else True
+            bear_mom = (cur_p < ema_15m and ema_15m > 0.0) and bear_disp_ok and (c_close < c_open) and (rsi <= 44.0)
+            bull_mom = (cur_p > ema_15m > 0.0) and bull_disp_ok and (c_close > c_open) and (rsi >= 56.0)
 
             pair_states[target] = {
                 "is_bull": is_bull,
@@ -2985,6 +2988,9 @@ class TradingPipeline:
         shift_clean = str(breadth_shift or "").upper().strip()
         if shift_clean == "BULLISH_RECOVERY":
             for sym, item in list(self._pullback_watchlist.items()):
+                base_sym = sym.replace('/', '-').split('-')[0].upper()
+                if base_sym in ("XAUT", "PAXG", "QQQ"):
+                    continue
                 if str(item.get("direction", "")).upper() == "SHORT":
                     reason = "Market-wide BULLISH_RECOVERY breadth shift detected (U-turn reversal, not a local pullback)."
                     print(f"🛑 [PullbackWatchlist] Invalidated {sym} (SHORT): {reason}")
@@ -2994,6 +3000,9 @@ class TradingPipeline:
                     purged.append(sym)
         elif shift_clean == "BEARISH_FLUSH":
             for sym, item in list(self._pullback_watchlist.items()):
+                base_sym = sym.replace('/', '-').split('-')[0].upper()
+                if base_sym in ("XAUT", "PAXG", "QQQ"):
+                    continue
                 if str(item.get("direction", "")).upper() == "LONG":
                     reason = "Market-wide BEARISH_FLUSH breadth shift detected (market-wide dump, not a local pullback)."
                     print(f"🛑 [PullbackWatchlist] Invalidated {sym} (LONG): {reason}")

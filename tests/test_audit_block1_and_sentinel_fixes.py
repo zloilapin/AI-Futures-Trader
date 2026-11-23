@@ -265,18 +265,19 @@ def test_pipeline_targeted_scan_isolates_extra_targets():
 
 def test_config_safety_bounds_be_activation_r():
     """
-    Verifies that _SAFETY_BOUNDS['be_activation_r'] ceiling is (0.70, 0.90).
+    Verifies that _SAFETY_BOUNDS['be_activation_r'] bounds are (1.10, 1.40).
     """
-    assert _SAFETY_BOUNDS["be_activation_r"] == (0.70, 0.90)
+    assert _SAFETY_BOUNDS["be_activation_r"] == (1.10, 1.40)
 
     # Clamping tests
-    with patch("core.config._TUNED_CACHE", {"mtime": time.time(), "params": {"be_activation_r": 1.20}}):
-        val = get_tuned_param("be_activation_r", 0.75)
-        assert val == 0.90 # Clamped to ceiling 0.90!
+    with patch("core.config.config.USE_EXTERNAL_TUNED_PARAMS", True):
+        with patch("core.config._TUNED_CACHE", {"mtime": time.time(), "params": {"be_activation_r": 1.60}}):
+            val = get_tuned_param("be_activation_r", 1.15)
+            assert val == 1.40 # Clamped to ceiling 1.40!
 
-    with patch("core.config._TUNED_CACHE", {"mtime": time.time(), "params": {"be_activation_r": 0.50}}):
-        val2 = get_tuned_param("be_activation_r", 0.75)
-        assert val2 == 0.70 # Clamped to floor 0.70!
+        with patch("core.config._TUNED_CACHE", {"mtime": time.time(), "params": {"be_activation_r": 0.90}}):
+            val2 = get_tuned_param("be_activation_r", 1.15)
+            assert val2 == 1.10 # Clamped to floor 1.10!
 
 
 # ─── 6. Thread-Safe TradeLogger Lock ─────────────────────────────────────────

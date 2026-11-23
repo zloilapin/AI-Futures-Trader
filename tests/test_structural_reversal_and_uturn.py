@@ -399,7 +399,7 @@ def test_cross_asset_breadth_recovery_and_flush_detection():
     - BULLISH_RECOVERY when BTC + ETH reverse or >= 4/7 pairs reverse bullish.
     - BEARISH_FLUSH when BTC + ETH reverse or >= 4/7 pairs reverse bearish.
     """
-    def make_mock_sym_data(cur_px, ema_15m, ema_1h, vwap, rsi, is_bull_candle=True):
+    def make_mock_sym_data(cur_px, ema_15m, ema_1h, vwap, rsi, is_bull_candle=True, atr_14=10.0):
         return {
             "price_data": {"current_price": cur_px},
             "indicators": {
@@ -408,6 +408,7 @@ def test_cross_asset_breadth_recovery_and_flush_detection():
                 "ema_20_1h": ema_1h,
                 "vwap": vwap,
                 "rsi_15m": rsi,
+                "atr_14": atr_14,
                 "last_closed_candle_close": cur_px + (0.5 if is_bull_candle else -0.5),
                 "candle_open": cur_px
             },
@@ -419,8 +420,8 @@ def test_cross_asset_breadth_recovery_and_flush_detection():
 
     # Case 1: BTC and ETH both reclaim mean with bullish momentum -> BULLISH_RECOVERY
     universe_data_bullish_leaders = {
-        "BTC-USD": make_mock_sym_data(68000.0, 67200.0, 67500.0, 67300.0, 56.0, is_bull_candle=True),
-        "ETH-USD": make_mock_sym_data(2550.0, 2500.0, 2520.0, 2510.0, 55.0, is_bull_candle=True),
+        "BTC-USD": make_mock_sym_data(68000.0, 67200.0, 67500.0, 67300.0, 58.0, is_bull_candle=True),
+        "ETH-USD": make_mock_sym_data(2550.0, 2500.0, 2520.0, 2510.0, 58.0, is_bull_candle=True),
         "SOL-USD": make_mock_sym_data(180.0, 185.0, 186.0, 184.0, 45.0, is_bull_candle=False),
         "BNB-USD": make_mock_sym_data(620.0, 625.0, 626.0, 624.0, 44.0, is_bull_candle=False),
         "ZEC-USD": make_mock_sym_data(840.0, 850.0, 855.0, 852.0, 42.0, is_bull_candle=False),
