@@ -3907,9 +3907,6 @@ class NadoTradingService(BaseTradingService):
     async def force_close_position(self, symbol: str, bypass_check: bool = False, max_retries: int = 3, exit_reason: Optional[str] = None) -> tuple:
         """Manually closes a position on Nado by firing a close_position market order.
         Includes retry logic and backoff to handle Indexer lag immediately after entry."""
-        if not self.is_connected:
-            return False, 0.0
-            
         canonical_sym = symbol.replace('/', '-').strip().upper()
         if '-' not in canonical_sym:
             canonical_sym = f"{canonical_sym}-USD"
@@ -3917,33 +3914,38 @@ class NadoTradingService(BaseTradingService):
         pos = self.active_positions.get(symbol) or self.active_positions.get(canonical_sym) or self.active_positions.get(base_symbol) or {}
 
         # INVARIANT 3: On-Chain Ledger Purity
-        # When is_on_chain_position is True (or live trading is active on Nado CLOB),
+        # When has_real_onchain_proof is True (real on-chain digest, native triggers, restored state, or non-virtual sender),
         # a virtual exit trigger (TIME_STOP_BE, SENTINEL_CLOSE) must NEVER remove the position
         # from active_positions or append a record to trade_journal.json unless the corresponding
         # on-chain market close order has actually succeeded on Nado CLOB.
-        is_explicitly_virtual = bool(pos.get("is_virtual") or pos.get("is_shadow"))
-        is_on_chain_position = bool(
-            pos.get("sender")
-            or pos.get("product_id")
-            or pos.get("native_triggers_placed")
+        # Note: product_id is market metadata present on shadow positions for price polling and must NOT mark a shadow position as on-chain.
+        open_digest = str(pos.get("open_digest") or "")
+        is_shadow_digest = open_digest.startswith(("0xshadow", "shadow_"))
+        is_explicitly_virtual = bool(pos.get("is_virtual") or pos.get("is_shadow") or is_shadow_digest)
+        has_real_onchain_proof = bool(
+            pos.get("native_triggers_placed")
             or "restored" in str(pos.get("original_thesis", "")).lower()
-        )
-        is_live_trading = bool(
-            getattr(config, "NADO_LIVE_TRADING_ENABLED", False)
-            or getattr(config, "LIVE_TRADING_ENABLED", False)
-            or getattr(self, "is_connected", False)
+            or (bool(open_digest) and not is_shadow_digest)
+            or (bool(pos.get("sender")) and not is_explicitly_virtual)
         )
 
-        # Virtual close is permitted if SHADOW_MODE or explicitly virtual, provided position is not on-chain
-        is_virtual_allowed = (is_explicitly_virtual or getattr(config, "SHADOW_MODE", False)) and not is_on_chain_position
+        # Virtual close is permitted if SHADOW_MODE or explicitly virtual, provided position has no real on-chain proof
+        is_virtual_allowed = (is_explicitly_virtual or getattr(config, "SHADOW_MODE", False)) and not has_real_onchain_proof
+
+        if not getattr(self, "is_connected", False) and not is_virtual_allowed:
+            return False, 0.0
 
         if is_virtual_allowed:
             if not pos:
                 return False, 0.0
             cur_price = float(pos.get("current_price", pos.get("entry_price", 0.0)) or 0.0)
             entry_px = float(pos.get("entry_price", 0.0) or 0.0)
-            cntr = float(pos.get("contracts", 0.0) or 0.0)
-            is_long = pos.get("direction") == "LONG"
+            cntr = float(pos.get("contracts") or pos.get("amount") or 0.0)
+            if cntr <= 0 and entry_px > 0:
+                sz = float(pos.get("notional_usd") or pos.get("size_usd") or 0.0)
+                cntr = sz / entry_px if sz > 0 else 0.0
+            direction = str(pos.get("direction", "LONG")).upper()
+            is_long = direction == "LONG"
             pnl = (cur_price - entry_px) * cntr if is_long else (entry_px - cur_price) * cntr
 
             # Determine granular exit tag instead of generic SHADOW_FORCE_CLOSE
@@ -3965,9 +3967,17 @@ class NadoTradingService(BaseTradingService):
             net_pnl = pnl - fee
             pos["close_reason"] = exit_tag
             pos["triggered_by"] = exit_tag
-            self._record_closed_trade_journal(
+            pos["closed_at"] = time.time()
+            pos["pnl_source"] = "SHADOW_VIRTUAL"
+
+            planned_risk = float(pos.get("planned_risk_usd") or pos.get("approved_risk_usd") or 0.0)
+            if planned_risk <= 0.0 and entry_px > 0 and float(pos.get("sl_price") or 0.0) > 0 and cntr > 0:
+                planned_risk = cntr * abs(entry_px - float(pos.get("sl_price") or 0.0))
+            accumulated_slices = float(pos.get("accumulated_realized_pnl", 0.0) or 0.0)
+
+            realized_r = self._record_closed_trade_journal(
                 symbol=canonical_sym,
-                direction=pos.get("direction", "LONG"),
+                direction=direction,
                 entry_price=entry_px,
                 exit_price=cur_price,
                 net_pnl=net_pnl,
@@ -3975,8 +3985,44 @@ class NadoTradingService(BaseTradingService):
                 fee=fee,
                 triggered_by=exit_tag
             )
-            del self.active_positions[canonical_sym]
-            self._save_state()
+            if not isinstance(realized_r, (int, float)):
+                realized_r = (net_pnl / planned_risk) if planned_risk > 0 else 0.0
+
+            close_info = {
+                "symbol": canonical_sym,
+                "direction": direction,
+                "entry_price": entry_px,
+                "exit_price": cur_price,
+                "closed_qty": cntr,
+                "gross_pnl_usd": round(pnl, 4),
+                "entry_fee_usd": round(float(pos.get("entry_fee_usd", 0.0) or 0.0), 4),
+                "exit_fee_usd": round(fee, 4),
+                "total_fee_usd": round(fee, 4),
+                "net_pnl_usd": round(net_pnl, 4),
+                "pnl": round(net_pnl, 4),
+                "pnl_usd": round(net_pnl, 4),
+                "fee": round(fee, 4),
+                "is_exact": True,
+                "realized_r": round(float(realized_r), 2),
+                "planned_risk_usd": planned_risk,
+                "pnl_source": "SHADOW_VIRTUAL",
+                "close_reason": exit_tag,
+                "triggered_by": exit_tag,
+                "strategy_mode": pos.get("strategy_mode", "UNKNOWN"),
+                "is_anti_bot": bool(pos.get("is_anti_bot", False) or pos.get("strategy_mode") == "MEAN_REVERSION"),
+                "accumulated_slices_pnl": accumulated_slices,
+            }
+            if not hasattr(self, "_last_close_info") or self._last_close_info is None:
+                self._last_close_info = {}
+            self._last_close_info[symbol] = close_info
+            self._last_close_info[base_symbol] = close_info
+            self._last_close_info[canonical_sym] = close_info
+
+            for k in (symbol, canonical_sym, base_symbol, f"{base_symbol}-USD"):
+                self.active_positions.pop(k, None)
+            self._save_positions()
+            if hasattr(self, "_initial_balance") and hasattr(self, "win_count"):
+                self._save_state()
             self._update_shadow_equity_pnl(net_pnl)
             return True, pnl
 

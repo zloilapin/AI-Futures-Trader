@@ -797,3 +797,141 @@ async def test_shadow_virtual_equity_ignored_in_live_mode(monkeypatch):
     assert summary["balance"] == 0.0
     assert summary["equity"] == 0.0
 
+
+# ==============================================================================
+# TEST 13: Shadow position with product_id closes virtually & updates shadow equity
+# ==============================================================================
+
+@pytest.mark.asyncio
+async def test_shadow_position_with_product_id_closes_virtually_and_updates_equity(monkeypatch):
+    """
+    Test 13: A shadow position containing product_id=16, is_shadow=True, is_virtual=True,
+    open_digest="0xshadow_test" must close via the virtual branch in force_close_position
+    when SHADOW_MODE=true, update shadow_equity.json (120.0 + net_pnl), append to
+    trade_journal.json, populate _last_close_info, and NEVER call client.market.close_position
+    or enqueue pending_reconciliations.
+    """
+    from core.state_store import StateStore
+
+    monkeypatch.setattr("core.config.config.SHADOW_MODE", True)
+    monkeypatch.setattr("core.config.config.SHADOW_VIRTUAL_EQUITY_USD", 120.0)
+
+    service = NadoTradingService()
+    service.is_connected = True
+    service.client = MagicMock()
+    service.client.market = MagicMock()
+    service.client.market.close_position = MagicMock(side_effect=AssertionError("Exchange close_position must NOT be called for shadow position!"))
+    service.pending_reconciliations = {}
+
+    entry_px = 60.0
+    exit_px = 58.0
+    contracts = 2.0
+    gross_pnl = (entry_px - exit_px) * contracts  # SHORT: +4.0
+    fee = contracts * exit_px * 0.0005  # 0.058
+    net_pnl = gross_pnl - fee  # 3.942
+
+    service.active_positions["HYPE-USD"] = {
+        "position_id": "HYPE-USD_test",
+        "symbol": "HYPE-USD",
+        "direction": "SHORT",
+        "entry_price": entry_px,
+        "current_price": exit_px,
+        "contracts": contracts,
+        "sl_price": 61.0,
+        "tp_price": 57.0,
+        "planned_risk_usd": 2.0,
+        "product_id": 16,
+        "is_shadow": True,
+        "is_virtual": True,
+        "open_digest": "0xshadow_test",
+        "strategy_mode": "TREND_FOLLOWING",
+        "macro_regime": "TRENDING",
+    }
+
+    success, returned_pnl = await service.force_close_position("HYPE-USD", bypass_check=True, exit_reason="STOP_LOSS")
+
+    assert success is True
+    assert returned_pnl == pytest.approx(gross_pnl, abs=1e-4)
+    assert service.client.market.close_position.call_count == 0
+    assert "HYPE-USD" not in service.active_positions
+    assert StateStore.load("data/memory/active_positions.json", default={}) == {}
+    assert len(service.pending_reconciliations) == 0
+    assert StateStore.load("data/memory/pending_reconciliations.json", default={}) == {}
+
+    shadow_state = StateStore.load("data/memory/shadow_equity.json")
+    assert shadow_state["base_equity"] == pytest.approx(120.0, abs=1e-4)
+    assert shadow_state["realized_pnl_usd"] == pytest.approx(net_pnl, abs=1e-4)
+    assert shadow_state["current_equity"] == pytest.approx(120.0 + net_pnl, abs=1e-4)
+
+    journal = StateStore.load("data/memory/trade_journal.json", default=[])
+    assert len(journal) == 1
+    assert journal[0]["symbol"] == "HYPE-USD"
+    assert journal[0]["net_pnl_usd"] == pytest.approx(net_pnl, abs=1e-4)
+    assert journal[0]["close_reason"] == "STOP_LOSS"
+
+    close_info = service._last_close_info.get("HYPE-USD")
+    assert close_info is not None
+    assert close_info["symbol"] == "HYPE-USD"
+    assert close_info["exit_price"] == exit_px
+    assert close_info["net_pnl_usd"] == pytest.approx(net_pnl, abs=1e-4)
+    assert close_info["close_reason"] == "STOP_LOSS"
+
+
+# ==============================================================================
+# TEST 14: Real on-chain position is never closed virtually
+# ==============================================================================
+
+@pytest.mark.asyncio
+async def test_real_onchain_position_blocked_from_virtual_close(monkeypatch):
+    """
+    Test 14: A real on-chain position (is_shadow=False, is_virtual=False, sender="0xabc...",
+    open_digest="0xreal123", product_id=16) must NEVER take the virtual close branch
+    when SHADOW_MODE=false (and even if SHADOW_MODE=true due to has_real_onchain_proof).
+    """
+    from core.state_store import StateStore
+
+    monkeypatch.setattr("core.config.config.SHADOW_MODE", False)
+
+    service = NadoTradingService()
+    service.is_connected = True
+    service.product_map = {"HYPE": 16, "HYPE-USD": 16}
+    service.wallet = MagicMock()
+    service.wallet.get_address.return_value = "0xabc"
+    service.client = MagicMock()
+    mock_sub = MagicMock()
+    mock_sub.subaccount = "0xabcsub"
+    service.client.subaccount.get_subaccounts.return_value = MagicMock(subaccounts=[mock_sub])
+    service.get_active_positions = AsyncMock(return_value=[{"symbol": "HYPE-USD", "product_id": 16, "pnl": 0.0}])
+    service.client.market.close_position = MagicMock(side_effect=RuntimeError("Sequencer RPC timeout"))
+
+    service.active_positions["HYPE-USD"] = {
+        "symbol": "HYPE-USD",
+        "direction": "SHORT",
+        "entry_price": 60.0,
+        "current_price": 58.0,
+        "contracts": 2.0,
+        "product_id": 16,
+        "sender": "0xabc123",
+        "open_digest": "0xreal123",
+        "is_shadow": False,
+        "is_virtual": False,
+    }
+
+    with patch.object(service, "_update_shadow_equity_pnl") as mock_shadow_eq:
+        success, pnl = await service.force_close_position("HYPE-USD", bypass_check=True, max_retries=1, exit_reason="STOP_LOSS")
+
+        assert success is False
+        assert service.client.market.close_position.call_count >= 1
+        assert "HYPE-USD" in service.active_positions
+        assert mock_shadow_eq.call_count == 0
+        assert StateStore.load("data/memory/trade_journal.json", default=[]) == []
+
+        # Also verify Invariant 3 holds even if SHADOW_MODE=True while real on-chain position exists
+        monkeypatch.setattr("core.config.config.SHADOW_MODE", True)
+        service.client.market.close_position.reset_mock()
+        success_shadow_on, _ = await service.force_close_position("HYPE-USD", bypass_check=True, max_retries=1, exit_reason="STOP_LOSS")
+        assert success_shadow_on is False
+        assert service.client.market.close_position.call_count >= 1
+        assert mock_shadow_eq.call_count == 0
+
+
