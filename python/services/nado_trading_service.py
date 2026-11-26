@@ -924,6 +924,7 @@ class NadoTradingService(BaseTradingService):
                     "tp_price": tp_price,
                     "sl_price": sl_price,
                     "initial_sl": sl_price,
+                    "initial_sl_price": sl_price,
                     "initial_tp": tp_price,
                     "highest_price": entry_price,
                     "lowest_price": entry_price,
@@ -1740,6 +1741,7 @@ class NadoTradingService(BaseTradingService):
                 "tp_price": tp_price,
                 "sl_price": sl_price,
                 "initial_sl": sl_price,
+                "initial_sl_price": sl_price,
                 "initial_tp": tp_price,
                 "leverage": leverage,
                 "highest_price": actual_entry_price,
@@ -4927,6 +4929,7 @@ class NadoTradingService(BaseTradingService):
         # Accumulate slice realized PnL
         current_acc_pnl = float(pos.get("accumulated_realized_pnl", 0.0))
         pos["accumulated_realized_pnl"] = round(current_acc_pnl + result.realized_pnl, 4)
+        pos["partial_tp_executed"] = True
         
         # Update plan dict in position
         pos["partial_tp_plan"] = plan.to_dict()
@@ -5875,11 +5878,19 @@ class NadoTradingService(BaseTradingService):
                         # Preserve and restore initial_sl immutability across syncs
                         saved_positions = self._load_positions()
                         saved_p = saved_positions.get(canonical_symbol) or saved_positions.get(base_symbol) or {}
+                        init_sl_saved = float(saved_p.get("initial_sl_price") or saved_p.get("initial_sl") or 0.0)
                         if float(tracked.get("initial_sl", 0.0) or 0.0) <= 0.0:
-                            if float(saved_p.get("initial_sl", 0.0) or 0.0) > 0.0:
-                                tracked["initial_sl"] = float(saved_p["initial_sl"])
+                            if init_sl_saved > 0.0:
+                                tracked["initial_sl"] = init_sl_saved
                             elif float(tracked.get("sl_price", 0.0) or 0.0) > 0.0:
                                 tracked["initial_sl"] = float(tracked["sl_price"])
+                        if float(tracked.get("initial_sl_price", 0.0) or 0.0) <= 0.0:
+                            if init_sl_saved > 0.0:
+                                tracked["initial_sl_price"] = init_sl_saved
+                            elif float(tracked.get("initial_sl", 0.0) or 0.0) > 0.0:
+                                tracked["initial_sl_price"] = float(tracked["initial_sl"])
+                        if "partial_tp_executed" not in tracked and "partial_tp_executed" in saved_p:
+                            tracked["partial_tp_executed"] = bool(saved_p["partial_tp_executed"])
                         if float(tracked.get("initial_tp", 0.0) or 0.0) <= 0.0:
                             if float(saved_p.get("initial_tp", 0.0) or 0.0) > 0.0:
                                 tracked["initial_tp"] = float(saved_p["initial_tp"])

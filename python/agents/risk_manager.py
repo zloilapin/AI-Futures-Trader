@@ -122,6 +122,33 @@ def get_normalized_atr_pct(market_data: Optional[Dict[str, Any]], entry_price: f
     return 1.50
 
 
+def _eval_pullback_net_rr(
+    dir_clean: str,
+    candidate: float,
+    s: float,
+    t: float,
+    slip: float,
+    fee: float,
+    fund: float,
+) -> float:
+    """Computes realized Net R:R at pullback candidate entry including slippage, fees, and funding."""
+    if dir_clean == "LONG":
+        exec_p = candidate * (1.0 + slip)
+        if s >= exec_p or t <= exec_p:
+            return -1.0
+        net_profit = (t - exec_p) - (exec_p + t) * fee - exec_p * fund
+        net_loss = (exec_p - s) + (exec_p + s) * fee + exec_p * max(0.0, fund)
+    else:
+        exec_p = candidate * (1.0 - slip)
+        if s <= exec_p or t >= exec_p:
+            return -1.0
+        net_profit = (exec_p - t) - (exec_p + t) * fee - exec_p * fund
+        net_loss = (s - exec_p) + (exec_p + s) * fee + exec_p * max(0.0, fund)
+    if net_profit <= 0.0 or net_loss <= 0.0:
+        return -1.0
+    return net_profit / net_loss
+
+
 def solve_optimal_pullback_entry(
     direction: str,
     current_price: float,
@@ -133,13 +160,16 @@ def solve_optimal_pullback_entry(
     min_notional_usd: float = 100.0,
     min_net_rr: float = 1.40,
     taker_fee_pct: float = 0.0005,
+    expected_slippage_pct: float = 0.0,
+    funding_cost_pct: float = 0.0,
+    require_strict_improvement: bool = False,
 ) -> Optional[float]:
     """
     Module 02: Mathematical Inverse Pullback Price Solver (P*).
     Derives the closed-form boundary for the optimal limit entry price P* that simultaneously satisfies:
       (1) Stop Distance Invariant: abs(P* - S) / P* <= 0.90 * (max_sl_dist_pct / 100.0)
       (2) Minimum Notional Risk Cap: (min_notional_usd / P*) * abs(P* - S) <= 0.95 * max_risk_usd
-      (3) Minimum Net R:R Invariant: abs(T - P*) / abs(P* - S) >= min_net_rr (accounting for 2*taker_fee_pct)
+      (3) Minimum Net R:R Invariant: abs(T - P*) / abs(P* - S) >= min_net_rr (accounting for fees, slippage & funding)
       (4) Breathing Room: abs(P* - S) >= 0.60 * atr_15m
     Returns P* if a solution exists in the pullback zone between current_price and structural_sl, or None.
     """
@@ -156,7 +186,9 @@ def solve_optimal_pullback_entry(
         risk_usd = float(max_risk_usd)
         min_notional = float(min_notional_usd)
         k_rr = float(min_net_rr)
-        fee = float(taker_fee_pct)
+        fee = max(0.0, float(taker_fee_pct))
+        slip = max(0.0, float(expected_slippage_pct or 0.0))
+        fund = float(funding_cost_pct or 0.0)
     except (ValueError, TypeError):
         return None
 
@@ -180,9 +212,6 @@ def solve_optimal_pullback_entry(
     # 4. Breathing Room:
     b_min = 0.60 * atr
 
-    # Round-trip fee fraction:
-    f_fee = 2.0 * fee
-
     if dir_clean == "SHORT":
         # Price is expected to pull back UP towards S before resuming DOWN towards T.
         # Required order: T < p_mkt < S. Pullback entry: p_mkt <= P* < S.
@@ -193,9 +222,11 @@ def solve_optimal_pullback_entry(
         # (S - P*) / P* <= d_cap  =>  P* >= S / (1 + d_cap)
         p_stop_bound = s / (1.0 + d_cap)
 
-        # Net R:R: (P* - T) / (S - P*) >= k_rr with fees
-        denom_rr = (1.0 + k_rr) * max(0.001, (1.0 - f_fee))
-        p_rr_bound = (k_rr * s + t) / denom_rr
+        # Net R:R accounting for slippage, round-trip fees (fee per side), and holding funding:
+        denom_rr = (1.0 - slip) * ((1.0 + k_rr) * (1.0 - fee) - fund - k_rr * max(0.0, fund))
+        if denom_rr <= 0.0 or (1.0 - slip) <= 0.0:
+            return None
+        p_rr_bound = ((k_rr * s + t) * (1.0 + fee)) / denom_rr
 
         # Lower bound on P*:
         p_min = max(p_mkt, p_stop_bound, p_rr_bound)
@@ -206,7 +237,20 @@ def solve_optimal_pullback_entry(
         if p_min > p_max:
             return None
 
-        return round(p_min, 6)
+        cand = round(p_min, 6)
+        if cand <= t or cand >= s:
+            return None
+        if require_strict_improvement:
+            if cand <= p_mkt:
+                return None
+            if _eval_pullback_net_rr("SHORT", cand, s, t, slip, fee, fund) < k_rr:
+                step = max(1e-6, round(p_mkt * 1e-6, 6))
+                nudged = round(cand + step, 6)
+                if nudged <= p_max and _eval_pullback_net_rr("SHORT", nudged, s, t, slip, fee, fund) >= k_rr:
+                    cand = nudged
+                else:
+                    return None
+        return cand
 
     elif dir_clean == "LONG":
         # Price is expected to pull back DOWN towards S before resuming UP towards T.
@@ -218,9 +262,11 @@ def solve_optimal_pullback_entry(
         # (P* - S) / P* <= d_cap  =>  P* <= S / (1.0 - d_cap)
         p_stop_bound = s / (1.0 - d_cap)
 
-        # Net R:R: (T - P*) / (P* - S) >= k_rr with fees
-        denom_rr = (1.0 + k_rr) * (1.0 + f_fee)
-        p_rr_bound = (k_rr * s + t) / denom_rr
+        # Net R:R accounting for slippage, round-trip fees (fee per side), and holding funding:
+        denom_rr = (1.0 + slip) * ((1.0 + k_rr) * (1.0 + fee) + fund + k_rr * max(0.0, fund))
+        if denom_rr <= 0.0:
+            return None
+        p_rr_bound = ((t + k_rr * s) * (1.0 - fee)) / denom_rr
 
         # Upper bound on P*:
         p_max = min(p_mkt, p_stop_bound, p_rr_bound)
@@ -231,7 +277,20 @@ def solve_optimal_pullback_entry(
         if p_min > p_max:
             return None
 
-        return round(p_max, 6)
+        cand = round(p_max, 6)
+        if cand <= s or cand >= t:
+            return None
+        if require_strict_improvement:
+            if cand >= p_mkt:
+                return None
+            if _eval_pullback_net_rr("LONG", cand, s, t, slip, fee, fund) < k_rr:
+                step = max(1e-6, round(p_mkt * 1e-6, 6))
+                nudged = round(cand - step, 6)
+                if nudged >= p_min and _eval_pullback_net_rr("LONG", nudged, s, t, slip, fee, fund) >= k_rr:
+                    cand = nudged
+                else:
+                    return None
+        return cand
 
     return None
 
@@ -252,7 +311,7 @@ class RiskManager(BaseAgent):
         if not isinstance(pos, dict):
             return False
         state = str(pos.get("protection_state") or pos.get("state") or "").upper()
-        if "PENDING" not in state and any(k in state for k in ("BREAK_EVEN", "TRAILING", "TIME_STOP_BE")):
+        if "PENDING" not in state and any(k in state for k in ("BREAK_EVEN", "TRAILING", "TIME_STOP_BE", "PROFIT_LOCK")):
             return True
         plan = pos.get("partial_tp_plan")
         if isinstance(plan, dict) and plan.get("be_activated"):
@@ -1542,7 +1601,15 @@ class RiskManager(BaseAgent):
                 min_notional_usd=calc_notional,
                 min_net_rr=min_rr_required,
                 taker_fee_pct=fee_pct / 2.0 if ('fee_pct' in locals() and fee_pct > 0) else 0.0005,
+                expected_slippage_pct=expected_slippage_pct,
+                funding_cost_pct=funding_cost_pct,
+                require_strict_improvement=True,
             )
+            if p_star is not None and (
+                (decision == "LONG" and (p_star >= current_price or p_star <= sl_price))
+                or (decision == "SHORT" and (p_star <= current_price or p_star >= sl_price))
+            ):
+                p_star = None
             if p_star is not None:
                 msg = (f"{strategy_mode} net RR ({candidate_net_rr:.2f}) is below minimum required "
                        f"{min_rr_required:.2f}:1 for {profile_name} profile "

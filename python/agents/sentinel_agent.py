@@ -2,6 +2,113 @@ import logging
 from typing import Dict, Any, Optional
 from core.logger import TradeLogger
 
+
+def _compute_r_ratchet_floor(
+    pos: Dict[str, Any],
+    direction: str,
+    entry: float,
+    highest: float,
+    lowest: float,
+    planned_r_dist: float,
+    mfe_r: float,
+) -> tuple[Optional[float], Optional[str], str]:
+    """
+    Deterministic monotonic R-Ratchet SL floor keyed on MFE (in 1R units) and TP progress.
+    Leaves MFE < 1.0R untouched and caps peak giveback as MFE/TP-progress expands.
+    """
+    if entry <= 0 or planned_r_dist <= 0:
+        return None, None, ""
+
+    tp_price = float(pos.get("tp_price") or pos.get("initial_tp") or 0.0)
+    progress_to_tp = 0.0
+    if direction == "LONG" and tp_price > entry:
+        progress_to_tp = max(0.0, (highest - entry) / (tp_price - entry))
+    elif direction == "SHORT" and 0.0 < tp_price < entry:
+        progress_to_tp = max(0.0, (entry - lowest) / (entry - tp_price))
+
+    if mfe_r >= 1.85 or progress_to_tp >= 0.85:
+        lock_r = max(1.25, mfe_r - 0.35)
+        ratchet_state = "TRAILING"
+    elif mfe_r >= 1.50:
+        lock_r = max(1.00, mfe_r - 0.50)
+        ratchet_state = "TRAILING"
+    elif mfe_r >= 1.00 and not bool(pos.get("partial_tp_executed")):
+        lock_r = 0.50
+        ratchet_state = "PROFIT_LOCK_05R"
+    else:
+        return None, None, ""
+
+    ratchet_sl = (entry + lock_r * planned_r_dist) if direction == "LONG" else (entry - lock_r * planned_r_dist)
+    reason = (
+        f"R-Ratchet Floor: MFE={mfe_r:.2f}R, TP_progress={progress_to_tp * 100:.0f}% -> "
+        f"SL floor locked at +{lock_r:.2f}R ({ratchet_sl:.4f})."
+    )
+    return ratchet_sl, ratchet_state, reason
+
+
+def _apply_r_ratchet_and_finalize(
+    pos: Dict[str, Any],
+    direction: str,
+    entry: float,
+    current_price: float,
+    current_sl: float,
+    candidate_sl: Optional[float],
+    new_state: str,
+    reasoning: str,
+    effective_min_improve: float,
+    planned_r_dist: float,
+    highest: float,
+    lowest: float,
+    mfe_r: float,
+) -> Optional[Dict[str, Any]]:
+    """
+    Merges monotonic R-Ratchet floor with strategy candidate SL, enforces 10 bps
+    geometric buffer from live price, monotonicity against current_sl, and hysteresis.
+    """
+    ratchet_sl, ratchet_state, ratchet_reason = _compute_r_ratchet_floor(
+        pos=pos,
+        direction=direction,
+        entry=entry,
+        highest=highest,
+        lowest=lowest,
+        planned_r_dist=planned_r_dist,
+        mfe_r=mfe_r,
+    )
+    if ratchet_sl is not None:
+        is_better = (
+            candidate_sl is None
+            or (direction == "LONG" and ratchet_sl > candidate_sl)
+            or (direction == "SHORT" and ratchet_sl < candidate_sl)
+        )
+        if is_better:
+            candidate_sl = ratchet_sl
+            new_state = ratchet_state
+            reasoning = f"{reasoning} | {ratchet_reason}" if reasoning else ratchet_reason
+
+    if candidate_sl is None:
+        return None
+
+    if direction == "LONG":
+        clamped_candidate = min(candidate_sl, current_price * (1.0 - 0.0010))
+        new_sl = max(current_sl, clamped_candidate) if current_sl > 0 else clamped_candidate
+        improvement = (new_sl - current_sl) if current_sl > 0 else new_sl
+        valid_side = new_sl < current_price
+    else:
+        clamped_candidate = max(candidate_sl, current_price * (1.0 + 0.0010))
+        new_sl = min(current_sl, clamped_candidate) if current_sl > 0 else clamped_candidate
+        improvement = (current_sl - new_sl) if current_sl > 0 else new_sl
+        valid_side = new_sl > current_price
+
+    min_hysteresis = (
+        max(effective_min_improve, 0.15 * planned_r_dist)
+        if (bool(pos.get("three_stage_trailing")) and planned_r_dist > 0)
+        else effective_min_improve
+    )
+    if (current_sl == 0 or improvement >= min_hysteresis) and valid_side:
+        return {"new_sl": new_sl, "state": new_state, "reasoning": reasoning}
+    return None
+
+
 class SentinelAgent:
     """
     Deterministic Execution/Risk Controller for active positions.
@@ -61,16 +168,25 @@ class SentinelAgent:
             lowest = min(lowest, entry, current_price)
             pos["lowest_price"] = lowest
 
-        # Update running Max Favorable Excursion (MFE in R-multiples)
-        p_risk = float(pos.get("planned_risk_usd", 0.0) or pos.get("approved_risk_usd", 0.0) or 0.0)
+        # Resolve initial 1R reference strictly from immutable initial SL or planned_risk_usd / contracts
+        # (never from a trailed SL in BREAK_EVEN/TRAILING/HALF_RISK_LOCK states)
+        _raw_init_sl = float(pos.get("initial_sl_price") or pos.get("initial_sl") or pos.get("approved_sl_price") or 0.0)
+        if _raw_init_sl > 0:
+            if (direction == "LONG" and _raw_init_sl >= entry) or (direction == "SHORT" and _raw_init_sl <= entry):
+                _raw_init_sl = 0.0
+
         cnt = float(pos.get("contracts", 0.0) or pos.get("amount", 0.0) or 0.0)
-        if p_risk <= 0.0 and entry > 0 and cnt > 0:
-            sl_init = float(pos.get("sl_price", 0.0) or 0.0)
-            if sl_init > 0:
-                p_risk = cnt * abs(entry - sl_init)
-        if p_risk > 0 and cnt > 0 and entry > 0:
+        p_risk = float(pos.get("planned_risk_usd", 0.0) or pos.get("approved_risk_usd", 0.0) or 0.0)
+        _untrailed_states = ("PROTECTED", "SOFTWARE_PROTECTED", "NATIVE_SL_CONFIRMED", "SUBMITTING_PROTECTION")
+        if _raw_init_sl <= 0 and not (p_risk > 0 and cnt > 0) and current_sl > 0 and current_state in _untrailed_states:
+            if (direction == "LONG" and current_sl < entry) or (direction == "SHORT" and current_sl > entry):
+                _raw_init_sl = current_sl
+
+        # Update running Max Favorable Excursion (MFE in R-multiples)
+        _mfe_r_basis = abs(entry - _raw_init_sl) if _raw_init_sl > 0 else ((p_risk / cnt) if (p_risk > 0 and cnt > 0) else 0.0)
+        if _mfe_r_basis > 0 and entry > 0:
             peak_diff = (highest - entry) if direction == "LONG" else (entry - lowest)
-            cur_mfe = round(max(0.0, (peak_diff * cnt) / p_risk), 4)
+            cur_mfe = round(max(0.0, peak_diff / _mfe_r_basis), 4)
             if cur_mfe > float(pos.get("max_favorable_excursion_r", 0.0) or 0.0):
                 pos["max_favorable_excursion_r"] = cur_mfe
 
@@ -120,18 +236,8 @@ class SentinelAgent:
         min_improve_pct = profile_rules.get("sentinel_min_improve_pct", getattr(config, "SENTINEL_MIN_IMPROVE_PCT", 0.0005))
         effective_min_improve = max(min_improve * eval_atr, entry * min_improve_pct)
 
-        # Calculate planned 1R distance from entry to initial SL
-        initial_sl = float(pos.get("initial_sl") or pos.get("approved_sl_price") or 0.0)
-        if initial_sl <= 0 and current_sl > 0:
-            if direction == "LONG" and current_sl < entry:
-                initial_sl = current_sl
-            elif direction == "SHORT" and current_sl > entry:
-                initial_sl = current_sl
-            elif current_state in ("PROTECTED", "SOFTWARE_PROTECTED", "NATIVE_SL_CONFIRMED", "SUBMITTING_PROTECTION"):
-                initial_sl = current_sl
-
-        cnt = float(pos.get("contracts", 0.0) or pos.get("amount", 0.0) or 0.0)
-        p_risk = float(pos.get("planned_risk_usd", 0.0) or pos.get("approved_risk_usd", 0.0) or 0.0)
+        # Calculate planned 1R distance from entry to immutable initial SL or planned_risk_usd / contracts
+        initial_sl = _raw_init_sl
         if initial_sl > 0:
             planned_r_dist = abs(entry - initial_sl)
         elif p_risk > 0 and cnt > 0:
@@ -141,6 +247,8 @@ class SentinelAgent:
 
         if pos.get("initial_sl") is None and initial_sl > 0:
             pos["initial_sl"] = initial_sl
+        if pos.get("initial_sl_price") is None and initial_sl > 0:
+            pos["initial_sl_price"] = initial_sl
 
         strategy_mode = str(pos.get("strategy_mode", "")).upper()
         from core.config import config
@@ -370,15 +478,25 @@ class SentinelAgent:
                     candidate_sl = trail_target
                     new_state = "TRAILING"
 
-            # Enforce Monotonic SL (Never worsen) & Geometric Invariant
-            if candidate_sl is not None:
-                max_allowed_sl = current_price * (1.0 - 0.0010)
-                clamped_candidate = min(candidate_sl, max_allowed_sl)
-                new_sl = max(current_sl, clamped_candidate) if current_sl > 0 else clamped_candidate
-                # Check minimum improvement threshold (>= 0.15R hysteresis when three_stage_trailing is explicitly set)
-                min_hysteresis = max(effective_min_improve, 0.15 * planned_r_dist) if (bool(pos.get("three_stage_trailing")) and planned_r_dist > 0) else effective_min_improve
-                if (current_sl == 0 or (new_sl - current_sl) >= min_hysteresis) and new_sl < current_price:
-                    return {"new_sl": new_sl, "state": new_state, "reasoning": reasoning}
+            # Apply Monotonic R-Ratchet Floor, Monotonic SL & Geometric Invariant
+            long_mfe_r = max(float(pos.get("max_favorable_excursion_r", 0.0) or 0.0), float(effective_r))
+            finalized = _apply_r_ratchet_and_finalize(
+                pos=pos,
+                direction="LONG",
+                entry=entry,
+                current_price=current_price,
+                current_sl=current_sl,
+                candidate_sl=candidate_sl,
+                new_state=new_state,
+                reasoning=reasoning,
+                effective_min_improve=effective_min_improve,
+                planned_r_dist=planned_r_dist,
+                highest=highest,
+                lowest=lowest,
+                mfe_r=long_mfe_r,
+            )
+            if finalized is not None:
+                return finalized
 
         else: # SHORT
             profit_distance = entry - current_price
@@ -539,15 +657,25 @@ class SentinelAgent:
                     candidate_sl = trail_target
                     new_state = "TRAILING"
 
-            # Enforce Monotonic SL (Never worsen) & Geometric Invariant
-            if candidate_sl is not None:
-                min_allowed_sl = current_price * (1.0 + 0.0010)
-                clamped_candidate = max(candidate_sl, min_allowed_sl)
-                new_sl = min(current_sl, clamped_candidate) if current_sl > 0 else clamped_candidate
-                # Check minimum improvement threshold (>= 0.15R hysteresis when three_stage_trailing is explicitly set)
-                min_hysteresis = max(effective_min_improve, 0.15 * planned_r_dist) if (bool(pos.get("three_stage_trailing")) and planned_r_dist > 0) else effective_min_improve
-                if (current_sl == 0 or (current_sl - new_sl) >= min_hysteresis) and new_sl > current_price:
-                    return {"new_sl": new_sl, "state": new_state, "reasoning": reasoning}
+            # Apply Monotonic R-Ratchet Floor, Monotonic SL & Geometric Invariant
+            short_mfe_r = max(float(pos.get("max_favorable_excursion_r", 0.0) or 0.0), float(effective_r))
+            finalized = _apply_r_ratchet_and_finalize(
+                pos=pos,
+                direction="SHORT",
+                entry=entry,
+                current_price=current_price,
+                current_sl=current_sl,
+                candidate_sl=candidate_sl,
+                new_state=new_state,
+                reasoning=reasoning,
+                effective_min_improve=effective_min_improve,
+                planned_r_dist=planned_r_dist,
+                highest=highest,
+                lowest=lowest,
+                mfe_r=short_mfe_r,
+            )
+            if finalized is not None:
+                return finalized
 
         return {"new_sl": None, "state": current_state, "reasoning": "No update required."}
 

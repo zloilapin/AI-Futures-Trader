@@ -935,3 +935,310 @@ async def test_real_onchain_position_blocked_from_virtual_close(monkeypatch):
         assert mock_shadow_eq.call_count == 0
 
 
+# ==============================================================================
+# TEST 15: SentinelAgent single-unit monotonic R-Ratchet (Fix #1)
+# ==============================================================================
+
+@pytest.mark.asyncio
+async def test_sentinel_single_unit_r_ratchet():
+    """
+    Verifies monotonic R-Ratchet SL floor anchored on immutable 1R (initial_sl_price / planned_risk_usd):
+    - MFE = 0.70R -> R-Ratchet does not intervene
+    - MFE = 1.21R (no partial_tp_executed) -> SL locks >= +0.50R (subject to 10 bps clamp)
+    - MFE = 1.60R -> SL locks >= +1.10R (MFE - 0.50R)
+    - MFE = 1.96R (TP=2.06R) -> SL locks >= +1.61R (MFE - 0.35R), monotonically non-worsening
+    """
+    sentinel = SentinelAgent(MagicMock(), MagicMock())
+    pos = {
+        "symbol": "HYPE-USD",
+        "direction": "LONG",
+        "entry_price": 100.0,
+        "sl_price": 98.0,
+        "initial_sl": 98.0,
+        "initial_sl_price": 98.0,
+        "tp_price": 104.12,  # +2.06R
+        "contracts": 5.0,
+        "planned_risk_usd": 10.0,
+        "highest_price": 101.40,
+        "lowest_price": 99.80,
+        "protection_state": "PROTECTED",
+        "strategy_mode": "TREND_FOLLOWING",
+        "three_stage_trailing": True,
+        "partial_tp_executed": False,
+        "open_time": time.time() - 600.0,
+    }
+    rules = {
+        "sentinel_be_atr": 1.0,
+        "sentinel_trail_activation_atr": 2.0,
+        "sentinel_trail_distance_atr": 1.5,
+        "sentinel_min_improve_atr": 0.25,
+    }
+
+    # 1. MFE = 0.70R -> untouched
+    res_070 = await sentinel.analyze(pos, {"price_data": {"current_price": 101.40}}, rules, atr_value=0.8)
+    assert res_070["new_sl"] is None
+    assert pos["initial_sl_price"] == 98.0
+
+    # 2. MFE = 1.21R -> +0.50R floor (101.00)
+    pos["highest_price"] = 102.42
+    res_121 = await sentinel.analyze(pos, {"price_data": {"current_price": 102.42}}, rules, atr_value=0.8)
+    assert res_121["new_sl"] is not None
+    assert res_121["new_sl"] >= 101.00 - 1e-6
+    assert res_121["new_sl"] <= 102.42 * 0.9990 + 1e-9
+    assert res_121["state"] == "PROFIT_LOCK_05R"
+    pos["sl_price"] = res_121["new_sl"]
+    pos["protection_state"] = res_121["state"]
+
+    # 3. MFE = 1.60R -> max(+1.00R, 1.60 - 0.50 = +1.10R) -> 102.20
+    pos["highest_price"] = 103.20
+    res_160 = await sentinel.analyze(pos, {"price_data": {"current_price": 103.20}}, rules, atr_value=0.8)
+    assert res_160["new_sl"] is not None
+    assert res_160["new_sl"] >= 102.20 - 1e-6
+    assert res_160["new_sl"] > pos["sl_price"]
+    assert res_160["state"] == "TRAILING"
+    pos["sl_price"] = res_160["new_sl"]
+    pos["protection_state"] = res_160["state"]
+
+    # 4. MFE = 1.96R (TP=2.06R) -> max(+1.25R, 1.96 - 0.35 = +1.61R) -> 103.22
+    pos["highest_price"] = 103.92
+    res_196 = await sentinel.analyze(pos, {"price_data": {"current_price": 103.92}}, rules, atr_value=0.8)
+    assert res_196["new_sl"] is not None
+    assert res_196["new_sl"] >= 103.22 - 1e-6
+    assert res_196["new_sl"] > pos["sl_price"]
+    assert res_196["state"] == "TRAILING"
+    assert pos["initial_sl_price"] == 98.0
+
+    # 5. SHORT symmetry check at MFE = 1.21R without partial_tp_executed
+    pos_short = {
+        "symbol": "ETH-USD",
+        "direction": "SHORT",
+        "entry_price": 2000.0,
+        "sl_price": 2040.0,
+        "initial_sl_price": 2040.0,  # 1R = 40.0
+        "tp_price": 1900.0,
+        "contracts": 0.1,
+        "planned_risk_usd": 4.0,
+        "highest_price": 2002.0,
+        "lowest_price": 1951.6,  # 1.21R
+        "protection_state": "PROTECTED",
+        "strategy_mode": "TREND_FOLLOWING",
+        "three_stage_trailing": True,
+        "partial_tp_executed": False,
+        "open_time": time.time() - 600.0,
+    }
+    res_short = await sentinel.analyze(pos_short, {"price_data": {"current_price": 1951.6}}, rules, atr_value=12.0)
+    assert res_short["new_sl"] is not None
+    assert res_short["new_sl"] <= 1980.0 + 1e-6  # <= entry - 0.50R
+    assert res_short["new_sl"] >= 1951.6 * 1.0010 - 1e-9
+    assert res_short["state"] == "PROFIT_LOCK_05R"
+
+
+# ==============================================================================
+# TEST 16: Block 30s CEO_WAIT_FOR_PULLBACK -> instant WATCHLIST_RETEST loop (Fix #2)
+# ==============================================================================
+
+@pytest.mark.asyncio
+async def test_ceo_wait_for_pullback_no_instant_same_price_retest():
+    """
+    Verifies that registering CEO_WAIT_FOR_PULLBACK when price already sits on 20 EMA
+    sets target_pullback_price strictly better than signal_price by >= min_improve,
+    blocks same-price retest after 30s (< 180s cooldown), and triggers only after real improvement.
+    """
+    pipeline = Pipeline.__new__(Pipeline)
+    pipeline._pullback_watchlist = {}
+    pipeline._pullback_context = {}
+    pipeline._cycle_running = False
+    pipeline._last_portfolio_data = {"total_usd": 120.0}
+    pipeline._save_pullback_watchlist = MagicMock()
+    pipeline.services = MagicMock()
+    pipeline.services.logger = MagicMock()
+    pipeline.services.trading_service = MagicMock()
+    pipeline.services.trading_service.active_positions = {}
+
+    market_data = {
+        "price_data": {"current_price": 100.0},
+        "indicators": {
+            "ema_20": 100.0,  # Already sitting right on 20 EMA!
+            "atr_14": 1.0,
+            "swing_low_15m": 96.0,
+            "swing_high_15m": 102.0,
+            "high_48h": 103.0,
+            "low_48h": 95.0,
+        },
+    }
+    profile = StrategyProfile(
+        strategy_mode="TREND_FOLLOWING",
+        has_directional_signal=True,
+        direction_bias="LONG",
+        reasoning="test",
+    )
+
+    registered = pipeline.register_pullback_candidate(
+        symbol="SOL-USD",
+        decision="LONG",
+        current_price=100.0,
+        directional_conf=80,
+        conviction=65,
+        strategy_mode="TREND_FOLLOWING",
+        market_data=market_data,
+        ceo_verdict={"reasoning": "EntryQuality < 70%", "trade_action": "WAIT_FOR_PULLBACK"},
+        strategy_profile=profile,
+        reason="CEO WAIT_FOR_PULLBACK",
+        source="CEO_WAIT_FOR_PULLBACK",
+    )
+    assert registered is not False
+    assert "SOL-USD" in pipeline._pullback_watchlist
+    item = pipeline._pullback_watchlist["SOL-USD"]
+    min_improve = max(0.35 * 1.0, 0.0025 * 100.0)  # 0.35
+    assert item["source"] == "CEO_WAIT_FOR_PULLBACK"
+    assert item["target_pullback_price"] <= 100.0 - min_improve + 1e-6
+
+    # Tick at T + 30s at the EXACT SAME price (100.0) -> must NOT trigger!
+    item["created_at"] = time.time() - 30.0
+    pipeline.services.fetcher.fetch_ohlcv = AsyncMock(return_value={
+        "current_price": 100.0,
+        "candles_20": [{"open": 100.0, "high": 100.1, "low": 99.95, "close": 100.0, "volume": 1000.0}] * 20,
+    })
+    triggered_same, _, _ = await pipeline.check_pullback_watchlist()
+    assert triggered_same is False
+    assert "SOL-USD" in pipeline._pullback_watchlist
+
+    # Genuine pullback down to target price (improvement >= min_improve) -> triggers!
+    target_px = item["target_pullback_price"]
+    pipeline.services.fetcher.fetch_ohlcv = AsyncMock(return_value={
+        "current_price": target_px,
+        "candles_20": [{"open": 100.0, "high": 100.0, "low": target_px - 0.02, "close": target_px, "volume": 1000.0}] * 20,
+    })
+    triggered_pullback, sym, _ = await pipeline.check_pullback_watchlist()
+    assert triggered_pullback is True
+    assert sym == "SOL-USD"
+
+    # Invalidation breach check: if improved target already breaches swing_low_15m - 0.30*ATR, discard
+    pipeline._pullback_watchlist.clear()
+    bad_market = {
+        "price_data": {"current_price": 100.0},
+        "indicators": {"ema_20": 100.0, "atr_14": 1.0, "swing_low_15m": 100.0},  # struct_floor = 99.70 > 99.65
+    }
+    res_discard = pipeline.register_pullback_candidate(
+        symbol="ADA-USD",
+        decision="LONG",
+        current_price=100.0,
+        directional_conf=80,
+        conviction=65,
+        strategy_mode="TREND_FOLLOWING",
+        market_data=bad_market,
+        ceo_verdict={"reasoning": "EntryQuality < 70%"},
+        strategy_profile=profile,
+        source="CEO_WAIT_FOR_PULLBACK",
+    )
+    assert res_discard is False
+    assert "ADA-USD" not in pipeline._pullback_watchlist
+
+
+# ==============================================================================
+# TEST 17: POOR_RISK_REWARD solver never returns P* == current entry price (Fix #3)
+# ==============================================================================
+
+@pytest.mark.asyncio
+async def test_poor_rr_solver_never_returns_current_entry_price():
+    """
+    Verifies C#120 regression (BTC-USD LONG @ $60,829 with Booster #1 clipped TP):
+    solve_optimal_pullback_entry and POOR_RISK_REWARD must NEVER emit P* == current_price.
+    Returns either a strictly better pullback price with net R:R >= min_rr_required or None / HOLD.
+    """
+    from agents.risk_manager import solve_optimal_pullback_entry, _eval_pullback_net_rr
+
+    # Direct solver verification on C#120 inputs with slippage
+    p_star_strict = solve_optimal_pullback_entry(
+        direction="LONG",
+        current_price=60829.0,
+        structural_sl=60281.539,
+        target_tp=61575.5985,
+        atr_15m=156.0,
+        max_sl_dist_pct=2.0,
+        max_risk_usd=2.58,
+        min_notional_usd=104.0,
+        min_net_rr=1.25,
+        taker_fee_pct=0.0005,
+        expected_slippage_pct=0.001,
+        funding_cost_pct=0.0,
+        require_strict_improvement=True,
+    )
+    if p_star_strict is not None:
+        assert p_star_strict < 60829.0
+        assert p_star_strict > 60281.539
+        assert _eval_pullback_net_rr("LONG", p_star_strict, 60281.539, 61575.5985, 0.001, 0.0005, 0.0) >= 1.25
+
+    # Infeasible clipped TP (room between SL + 0.6*ATR and TP cannot reach net R:R >= 1.25) -> None
+    p_star_impossible = solve_optimal_pullback_entry(
+        direction="LONG",
+        current_price=60829.0,
+        structural_sl=60281.539,
+        target_tp=60520.0,
+        atr_15m=156.0,
+        max_sl_dist_pct=2.0,
+        max_risk_usd=2.58,
+        min_notional_usd=104.0,
+        min_net_rr=1.25,
+        taker_fee_pct=0.0005,
+        expected_slippage_pct=0.001,
+        funding_cost_pct=0.0,
+        require_strict_improvement=True,
+    )
+    assert p_star_impossible is None
+
+    # Full RiskManager.analyze check forcing POOR_RISK_REWARD (both solver -> WAIT_FOR_PULLBACK and infeasible -> HOLD)
+    rm = RiskManager(MagicMock(), MagicMock())
+    ceo_decision = {
+        "symbol": "BTC-USD",
+        "decision": "LONG",
+        "conviction": 78,
+        "trade_action": "ENTER",
+        "entry_price": 60829.0,
+        "sl_price": 60350.0,
+        "tp_price": 62500.0,
+    }
+    market_clipped = {
+        "price_data": {"current_price": 60829.0},
+        "indicators": {
+            "atr_14": 156.0,
+            "ema_20": 60750.0,
+            "high_48h": 61610.0,  # Booster #1 clips TP to ~61586.60 (R:R ~1.58 >= 1.45, then slippage+fees+funding push net_rr < 1.25)
+            "low_48h": 60000.0,
+        },
+        "derivatives_data": {
+            "taker_fee_pct": 0.0005,
+            "funding_rate_hourly": 0.0002,
+            "expected_slippage_pct": 0.0015,
+            "size_increment": 0.0001,
+            "price_increment": 0.1,
+            "min_size": 0.0001,
+            "min_notional": 100.0,
+        },
+        "order_book_data": {"spread_pct": 0.02},
+    }
+    portfolio = {
+        "total_usd": 120.0,
+        "available_margin": 120.0,
+        "daily_drawdown_pct": 0.0,
+        "recent_streak": [],
+    }
+    verdict = await rm.analyze(
+        ceo_decision,
+        portfolio,
+        market_clipped,
+        effective_profile="BALANCED",
+        strategy_mode="TREND_FOLLOWING",
+        macro_regime="TRENDING",
+    )
+    assert verdict.get("veto_category") == "POOR_RISK_REWARD"
+    if verdict.get("trade_action") == "WAIT_FOR_PULLBACK":
+        p_out = verdict.get("target_pullback_price")
+        assert p_out is not None
+        assert p_out < 60829.0
+        assert p_out > 60350.0
+    else:
+        assert verdict.get("trade_action") == "HOLD"
+        assert verdict.get("target_pullback_price") is None
+
+

@@ -1232,7 +1232,12 @@ class TradingPipeline:
                             ceo_verdict=ceo_verdict,
                             strategy_profile=strategy_profile,
                             reason=final_trade_decision.guard_reason,
-                            target_pullback_price=final_trade_decision.get("target_pullback_price")
+                            target_pullback_price=final_trade_decision.get("target_pullback_price"),
+                            source=(
+                                "BREAKOUT_CLUSTER_CAP"
+                                if getattr(final_trade_decision, "rejection_tag", "") == "BREAKOUT_CANDLE_CLUSTER_CAP"
+                                else "CEO_WAIT_FOR_PULLBACK"
+                            ),
                         )
 
                     print(f"⏸️ Пропуск {symbol}. {final_trade_decision.guard_reason}")
@@ -2742,7 +2747,8 @@ class TradingPipeline:
         strategy_profile: Any,
         reason: str = "",
         ttl_seconds: int = 5400,  # 90 minutes (6 x 15m candles)
-        target_pullback_price: Optional[float] = None
+        target_pullback_price: Optional[float] = None,
+        source: str = "GENERAL",
     ):
         """
         Registers a high-conviction setup where price is temporarily extended from base (WAIT_FOR_PULLBACK).
@@ -2758,6 +2764,7 @@ class TradingPipeline:
         swing_high_15m = float(indicators.get("swing_high_15m") or indicators.get("high_48h") or 0.0)
         swing_low_15m = float(indicators.get("swing_low_15m") or indicators.get("low_48h") or 0.0)
         min_pullback_dist = max(0.5 * atr_14, current_price * 0.004) if atr_14 > 0 else (current_price * 0.008)
+        min_improve = max(0.35 * atr_14, 0.0025 * current_price) if atr_14 > 0 else (0.0025 * current_price)
         inval_dist = 1.2 * atr_14 if atr_14 > 0 else (current_price * 0.015)
 
         cand_reason = reason or (ceo_verdict.get("reasoning", "") if isinstance(ceo_verdict, dict) else "")
@@ -2812,6 +2819,37 @@ class TradingPipeline:
                         6
                     )
 
+        # CEO WAIT_FOR_PULLBACK contract: never register target_price at or worse than signal_price;
+        # force genuine pullback improvement >= min_improve and discard if it crosses invalidation.
+        if source == "CEO_WAIT_FOR_PULLBACK":
+            if decision == "LONG":
+                max_target = current_price - min_improve
+                clamped_target = min(float(target_pullback_price), ema_20, max_target) if ema_20 > 0 else min(float(target_pullback_price), max_target)
+                target_pullback_price = round(clamped_target, 6)
+                struct_floor = (swing_low_15m - (0.30 * atr_14)) if swing_low_15m > 0 else 0.0
+                ceo_inv = float((ceo_verdict or {}).get("invalidation_price") or (ceo_verdict or {}).get("sl_price") or 0.0) if isinstance(ceo_verdict, dict) else 0.0
+                hard_floor = max([x for x in (struct_floor, ceo_inv) if x > 0], default=0.0)
+                if target_pullback_price <= 0 or (hard_floor > 0 and target_pullback_price <= hard_floor):
+                    self.services.logger.info(
+                        f"[PullbackWatchlist] Discarded CEO_WAIT_FOR_PULLBACK for {symbol} (LONG): "
+                        f"improved target ${target_pullback_price:.4f} breaches invalidation ${hard_floor:.4f}."
+                    )
+                    return False
+            else:  # SHORT
+                min_target = current_price + min_improve
+                clamped_target = max(float(target_pullback_price), ema_20, min_target) if ema_20 > 0 else max(float(target_pullback_price), min_target)
+                target_pullback_price = round(clamped_target, 6)
+                struct_ceil = (swing_high_15m + (0.30 * atr_14)) if swing_high_15m > 0 else 0.0
+                ceo_inv = float((ceo_verdict or {}).get("invalidation_price") or (ceo_verdict or {}).get("sl_price") or 0.0) if isinstance(ceo_verdict, dict) else 0.0
+                ceil_candidates = [x for x in (struct_ceil, ceo_inv) if x > 0]
+                hard_ceil = min(ceil_candidates) if ceil_candidates else 0.0
+                if hard_ceil > 0 and target_pullback_price >= hard_ceil:
+                    self.services.logger.info(
+                        f"[PullbackWatchlist] Discarded CEO_WAIT_FOR_PULLBACK for {symbol} (SHORT): "
+                        f"improved target ${target_pullback_price:.4f} breaches invalidation ${hard_ceil:.4f}."
+                    )
+                    return False
+
         if decision == "LONG":
             raw_inval = target_pullback_price - inval_dist
             if swing_low_15m > 0:
@@ -2843,6 +2881,8 @@ class TradingPipeline:
             "conviction": conviction,
             "strategy_mode": strategy_mode,
             "reason": cand_reason,
+            "source": source,
+            "min_improve": round(min_improve, 6),
             "created_at": now_ts,
             "added_at": added_str,
             "expires_at": now_ts + ttl_seconds,
@@ -3135,6 +3175,21 @@ class TradingPipeline:
             # 4. Pullback check
             signal_price = float(item.get("signal_price", 0.0) or item.get("initial_price", current_price))
             is_strict_p_star = bool(item.get("is_p_star"))
+            cand_source = str(item.get("source") or "GENERAL")
+            if cand_source == "CEO_WAIT_FOR_PULLBACK":
+                age_sec = max(0.0, now_ts - float(item.get("created_at") or now_ts))
+                atr_item = float(item.get("atr_15m") or item.get("atr_14") or 0.0)
+                min_imp = float(item.get("min_improve") or 0.0)
+                if min_imp <= 0 and signal_price > 0:
+                    min_imp = max(0.35 * atr_item, 0.0025 * signal_price) if atr_item > 0 else (0.0025 * signal_price)
+                price_imp = (signal_price - current_price) if direction == "LONG" else (current_price - signal_price)
+                if age_sec < 180.0 and price_imp < min_imp:
+                    self.services.logger.debug(
+                        f"[PullbackWatchlist] {symbol} CEO_WAIT_FOR_PULLBACK cooldown active "
+                        f"({age_sec:.0f}s < 180s, price_imp={price_imp:.4f} < min_imp={min_imp:.4f}). Holding."
+                    )
+                    continue
+
             candle = ohlcv.get("candles_20", [{}])[-1] if (isinstance(ohlcv.get("candles_20"), list) and ohlcv.get("candles_20")) else {}
             c_low = float(candle.get("low", current_price) or current_price)
             c_high = float(candle.get("high", current_price) or current_price)
@@ -3154,6 +3209,10 @@ class TradingPipeline:
                 if atr_15m <= 0:
                     atr_15m = current_price * 0.015
                 corridor_band = 0.25 * atr_15m
+                if cand_source == "CEO_WAIT_FOR_PULLBACK":
+                    min_imp_band = float(item.get("min_improve") or 0.0)
+                    if min_imp_band > 0:
+                        corridor_band = min(corridor_band, 0.5 * min_imp_band)
                 corridor_low = target_price - corridor_band
                 corridor_high = target_price + corridor_band
 
@@ -3185,6 +3244,7 @@ class TradingPipeline:
                     "direction": direction,
                     "directional_confidence": item.get("directional_confidence") or item.get("conviction") or item.get("original_dir_conf", 80),
                     "created_at": item.get("created_at", now_ts),
+                    "source": cand_source,
                 }
                 for s in symbols_to_delete:
                     self._pullback_watchlist.pop(s, None)
