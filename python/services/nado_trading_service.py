@@ -962,6 +962,11 @@ class NadoTradingService(BaseTradingService):
                     "initial_tp": tp_price,
                     "highest_price": entry_price,
                     "lowest_price": entry_price,
+                    "max_pnl_usd": 0.0,
+                    "max_mfe_r": 0.0,
+                    "min_pnl_usd": 0.0,
+                    "min_mae_r": 0.0,
+                    "max_favorable_excursion_r": 0.0,
                     "open_time": time.time(),
                     "leverage": leverage,
                     "open_digest": mock_digest,
@@ -1829,6 +1834,10 @@ class NadoTradingService(BaseTradingService):
                 "entry_quality": float(entry_quality or 0.0),
                 "bb_pos_pct": float(bb_pos_pct or 50.0),
                 "macro_range_score": float(macro_range_score or 0.0),
+                "max_pnl_usd": 0.0,
+                "max_mfe_r": 0.0,
+                "min_pnl_usd": 0.0,
+                "min_mae_r": 0.0,
                 "max_favorable_excursion_r": 0.0
             }
             self._save_positions()
@@ -2600,6 +2609,94 @@ class NadoTradingService(BaseTradingService):
                 self.processed_fill_digests.add(d_norm)
         self._save_processed_fills()
 
+    @staticmethod
+    def _update_position_excursion_metrics(pos: Dict[str, Any], current_price: float) -> bool:
+        """
+        Updates running highest/lowest price and unrealized MFE/MAE excursions
+        (`max_pnl_usd`, `max_mfe_r`, `min_pnl_usd`, `min_mae_r`, `max_favorable_excursion_r`).
+        Returns True if a new MFE/MAE or price extreme was recorded.
+        """
+        if not isinstance(pos, dict) or current_price <= 0 or not math.isfinite(current_price):
+            return False
+
+        changed = False
+        entry = float(pos.get("entry_price") or 0.0)
+        if entry <= 0:
+            return False
+
+        hi_prev = pos.get("highest_price")
+        lo_prev = pos.get("lowest_price")
+        hi = float(hi_prev) if (hi_prev is not None and float(hi_prev) > 0) else entry
+        lo = float(lo_prev) if (lo_prev is not None and float(lo_prev) > 0) else entry
+
+        if current_price > hi:
+            hi = current_price
+            pos["highest_price"] = hi
+            changed = True
+        elif hi_prev is None:
+            pos["highest_price"] = hi
+
+        if current_price < lo:
+            lo = current_price
+            pos["lowest_price"] = lo
+            changed = True
+        elif lo_prev is None:
+            pos["lowest_price"] = lo
+
+        cnt = float(pos.get("contracts") or pos.get("amount") or 0.0)
+        pos_dir = str(pos.get("direction") or "LONG").upper()
+        initial_sl = float(pos.get("initial_sl_price") or pos.get("initial_sl") or pos.get("sl_price") or 0.0)
+        planned_r_dist = abs(entry - initial_sl) if initial_sl > 0 else 0.0
+        p_risk = float(pos.get("planned_risk_usd") or pos.get("approved_risk_usd") or 0.0)
+        if p_risk <= 0.0 and planned_r_dist > 0 and cnt > 0:
+            p_risk = cnt * planned_r_dist
+
+        cur_diff = (current_price - entry) if pos_dir == "LONG" else (entry - current_price)
+        peak_diff = (hi - entry) if pos_dir == "LONG" else (entry - lo)
+        trough_diff = (lo - entry) if pos_dir == "LONG" else (entry - hi)
+
+        if cnt > 0:
+            cur_pnl_usd = round(cur_diff * cnt, 4)
+            peak_pnl_usd = round(max(0.0, peak_diff * cnt, cur_pnl_usd), 4)
+            trough_pnl_usd = round(min(0.0, trough_diff * cnt, cur_pnl_usd), 4)
+
+            prev_max_pnl = pos.get("max_pnl_usd")
+            if prev_max_pnl is None or peak_pnl_usd > float(prev_max_pnl):
+                pos["max_pnl_usd"] = peak_pnl_usd
+                changed = True
+
+            prev_min_pnl = pos.get("min_pnl_usd")
+            if prev_min_pnl is None or trough_pnl_usd < float(prev_min_pnl):
+                pos["min_pnl_usd"] = trough_pnl_usd
+                changed = True
+
+        if planned_r_dist > 0 or (p_risk > 0 and cnt > 0):
+            if planned_r_dist > 0:
+                cur_r = cur_diff / planned_r_dist
+                peak_r = round(max(0.0, peak_diff / planned_r_dist, cur_r), 4)
+                trough_r = round(min(0.0, trough_diff / planned_r_dist, cur_r), 4)
+            else:
+                cur_r = (cur_diff * cnt) / p_risk
+                peak_r = round(max(0.0, (peak_diff * cnt) / p_risk, cur_r), 4)
+                trough_r = round(min(0.0, (trough_diff * cnt) / p_risk, cur_r), 4)
+
+            prev_mfe = pos.get("max_mfe_r")
+            if prev_mfe is None or peak_r > float(prev_mfe):
+                pos["max_mfe_r"] = peak_r
+                changed = True
+
+            prev_mae = pos.get("min_mae_r")
+            if prev_mae is None or trough_r < float(prev_mae):
+                pos["min_mae_r"] = trough_r
+                changed = True
+
+            prev_legacy_mfe = float(pos.get("max_favorable_excursion_r", 0.0) or 0.0)
+            best_mfe = max(prev_legacy_mfe, float(pos.get("max_mfe_r", peak_r) or 0.0))
+            if best_mfe > prev_legacy_mfe or "max_favorable_excursion_r" not in pos:
+                pos["max_favorable_excursion_r"] = round(best_mfe, 4)
+
+        return changed
+
     def _record_closed_trade_journal(
         self,
         symbol: str,
@@ -2636,6 +2733,19 @@ class NadoTradingService(BaseTradingService):
         exit_fee = float(pos_data.get("exit_fee_usd", fee) or fee)
         total_fee = float(pos_data.get("total_fee_usd", fee) or fee)
         pnl_source = pos_data.get("pnl_source", "EXACT")
+
+        if exit_price and float(exit_price) > 0:
+            self._update_position_excursion_metrics(pos_data, float(exit_price))
+        max_mfe_r_val = round(
+            max(
+                float(pos_data.get("max_mfe_r", 0.0) or 0.0),
+                float(pos_data.get("max_favorable_excursion_r", 0.0) or 0.0),
+            ),
+            4,
+        )
+        max_pnl_usd_val = round(float(pos_data.get("max_pnl_usd", 0.0) or 0.0), 4)
+        min_mae_r_val = round(float(pos_data.get("min_mae_r", 0.0) or 0.0), 4)
+        min_pnl_usd_val = round(float(pos_data.get("min_pnl_usd", 0.0) or 0.0), 4)
 
         trade_entry = {
             "position_id": str(pos_data.get("position_id") or f"{symbol}_{int(pos_data.get('open_time', time.time())*1000)}"),
@@ -2675,7 +2785,11 @@ class NadoTradingService(BaseTradingService):
             "entry_quality": float(pos_data.get("entry_quality", 0.0) or 0.0),
             "bb_pos_pct": float(pos_data.get("bb_pos_pct", 50.0) or 50.0),
             "macro_range_score": float(pos_data.get("macro_range_score", 0.0) or 0.0),
-            "max_favorable_excursion_r": float(pos_data.get("max_favorable_excursion_r", 0.0) or 0.0)
+            "max_favorable_excursion_r": max_mfe_r_val,
+            "max_mfe_r": max_mfe_r_val,
+            "max_pnl_usd": max_pnl_usd_val,
+            "min_mae_r": min_mae_r_val,
+            "min_pnl_usd": min_pnl_usd_val
         }
 
         try:
@@ -2796,12 +2910,6 @@ class NadoTradingService(BaseTradingService):
             return closed_reports
             
         try:
-            # Bypass cache for checking closures to be perfectly accurate
-            positions = await self.get_active_positions(bypass_cache=True)
-            if not getattr(self, "_last_positions_fetch_ok", True):
-                logger.warning(f"[NadoTradingService] ⚠️ Active positions fetch unconfirmed. Skipping closure check for {symbol}.")
-                return closed_reports
-
             pos = self.active_positions[symbol]
             canonical_sym = symbol.replace('/', '-').strip().upper()
             if '-' not in canonical_sym:
@@ -2817,6 +2925,11 @@ class NadoTradingService(BaseTradingService):
             if is_virtual_pos:
                 still_open = True
             else:
+                # Bypass cache for checking closures to be perfectly accurate on real subaccount
+                positions = await self.get_active_positions(bypass_cache=True)
+                if not getattr(self, "_last_positions_fetch_ok", True):
+                    logger.warning(f"[NadoTradingService] ⚠️ Active positions fetch unconfirmed. Skipping closure check for {symbol}.")
+                    return closed_reports
                 for p in positions:
                     p_prod = p.get("_product_id") or p.get("product_id") or self.product_map.get(p.get("symbol"))
                     if prod_id is not None and p_prod is not None:
@@ -3051,9 +3164,12 @@ class NadoTradingService(BaseTradingService):
                     else:
                         hit_sl = False
 
-                    # Keep current_price fresh for virtual positions
-                    if is_virtual_pos and current_price > 0:
-                        pos["current_price"] = current_price
+                    # Keep current_price and MFE/MAE excursions fresh
+                    if current_price > 0:
+                        if is_virtual_pos:
+                            pos["current_price"] = current_price
+                        if self._update_position_excursion_metrics(pos, current_price):
+                            self._save_positions()
 
                     is_m2_open_tail = (str(pos.get("strategy_engine") or "").upper() == "M2_SQUEEZE" or bool(pos.get("open_tail")))
                     if is_m2_open_tail:
@@ -6042,7 +6158,7 @@ class NadoTradingService(BaseTradingService):
                                 tracked["initial_tp"] = float(tracked["tp_price"])
                         if "position_id" not in tracked and saved_p.get("position_id"):
                             tracked["position_id"] = saved_p["position_id"]
-                        for m2_k in ("strategy_engine", "open_tail", "highest_4h_high", "lowest_4h_low", "last_chandelier_bar_ts", "atr14_4h", "m2_tier"):
+                        for m2_k in ("strategy_engine", "open_tail", "highest_4h_high", "lowest_4h_low", "last_chandelier_bar_ts", "atr14_4h", "m2_tier", "max_pnl_usd", "max_mfe_r", "min_pnl_usd", "min_mae_r", "max_favorable_excursion_r"):
                             if m2_k not in tracked and m2_k in saved_p:
                                 tracked[m2_k] = saved_p[m2_k]
                         is_tracked_open_tail = bool(tracked.get("open_tail") or str(tracked.get("strategy_engine") or "").upper() == "M2_SQUEEZE")
@@ -6299,6 +6415,11 @@ class NadoTradingService(BaseTradingService):
                     "leverage": pos.get("leverage", 1),
                     "highest_price": highest_price,
                     "lowest_price": lowest_price,
+                    "max_pnl_usd": float(saved_p.get("max_pnl_usd", 0.0) or 0.0),
+                    "max_mfe_r": float(saved_p.get("max_mfe_r", saved_p.get("max_favorable_excursion_r", 0.0)) or 0.0),
+                    "min_pnl_usd": float(saved_p.get("min_pnl_usd", 0.0) or 0.0),
+                    "min_mae_r": float(saved_p.get("min_mae_r", 0.0) or 0.0),
+                    "max_favorable_excursion_r": float(saved_p.get("max_favorable_excursion_r", saved_p.get("max_mfe_r", 0.0)) or 0.0),
                     "protection_state": protection_state,
                     "sl_protection_mode": saved_p.get("sl_protection_mode", "EXCHANGE_PROTECTED" if sl_digest else "SOFTWARE_ONLY"),
                     "use_software_tpsl": bool(saved_p.get("use_software_tpsl", False)),
@@ -7311,6 +7432,7 @@ class NadoTradingService(BaseTradingService):
                     return_exceptions=False
                 ) if fetch_targets else []
                 price_map = dict(fetched_pairs)
+                any_new_extreme = False
 
                 for symbol, pos, product_id in fetch_targets:
                     try:
@@ -7336,11 +7458,8 @@ class NadoTradingService(BaseTradingService):
                             if not hasattr(self, "_latest_prices") or self._latest_prices is None:
                                 self._latest_prices = {}
                             self._latest_prices[symbol] = current_price
-                            entry = pos.get("entry_price", 0)
-                            if current_price > pos.get("highest_price", entry):
-                                pos["highest_price"] = current_price
-                            if current_price < pos.get("lowest_price", entry):
-                                pos["lowest_price"] = current_price
+                            if self._update_position_excursion_metrics(pos, current_price):
+                                any_new_extreme = True
 
                             # Update running Max Favorable Excursion (MFE in R-multiples)
                             p_risk = float(pos.get("planned_risk_usd", 0.0) or pos.get("approved_risk_usd", 0.0) or 0.0)
@@ -7355,12 +7474,7 @@ class NadoTradingService(BaseTradingService):
                                     p_risk = cnt * planned_r_dist
 
                             if (planned_r_dist > 0 or p_risk > 0) and cnt > 0 and entry > 0:
-                                h_p = float(pos.get("highest_price", entry) or entry)
-                                l_p = float(pos.get("lowest_price", entry) or entry)
-                                peak_diff = (h_p - entry) if pos_dir == "LONG" else (entry - l_p)
-                                cur_mfe_r = round(max(0.0, peak_diff / planned_r_dist), 4) if planned_r_dist > 0 else round(max(0.0, (peak_diff * cnt) / p_risk), 4)
-                                if cur_mfe_r > float(pos.get("max_favorable_excursion_r", 0.0) or 0.0):
-                                    pos["max_favorable_excursion_r"] = cur_mfe_r
+                                cur_mfe_r = float(pos.get("max_favorable_excursion_r", pos.get("max_mfe_r", 0.0)) or 0.0)
 
                                 # Optional Flag-Gated Late Break-Even (Half-Risk 0.75R & Early BE 1.15R removed)
                                 is_m2_open_tail = (str(pos.get("strategy_engine") or "").upper() == "M2_SQUEEZE" or bool(pos.get("open_tail")))
@@ -7591,9 +7705,10 @@ class NadoTradingService(BaseTradingService):
                     except Exception as sym_err:
                         logger.warning(f"[NadoTradingService] ⚠️ Fast Price Monitor error on {symbol}: {sym_err}")
                             
-                # Fix #1+#9: Periodic save of highest/lowest prices (every 60s)
+                # Fix #1+#9: Periodic save of highest/lowest prices and MFE/MAE extremes
                 import time as _time
-                if _time.time() - getattr(self, '_last_pos_save', 0) > 60:
+                save_cooldown = 5.0 if any_new_extreme else 60.0
+                if _time.time() - getattr(self, '_last_pos_save', 0) >= save_cooldown:
                     self._save_positions()
                     self._last_pos_save = _time.time()
             except Exception as e:

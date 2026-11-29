@@ -635,3 +635,288 @@ async def test_step2_pullback_watchlist_gate_and_pipeline_wiring():
     assert mock_agents.bear.analyze.called is True
     assert mock_agents.ceo.analyze.called is True
     assert full_pipe._pullback_watchlist == {}
+
+
+@pytest.mark.asyncio
+async def test_excursion_mfe_mae_tracking_sync_journal_and_tg_card(tmp_path):
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from core.state_store import StateStore
+    from services.telegram_bot_listener import TelegramBotListener
+
+    prev_override = StateStore._base_dir_override
+    StateStore._base_dir_override = str(tmp_path)
+    try:
+        with patch.object(config, "SHADOW_MODE", True), patch.object(config, "SHADOW_VIRTUAL_EQUITY_USD", 120.0):
+            svc = NadoTradingService(nado_client=None)
+            svc.is_connected = True
+            svc.default_subaccount_id = "0xshadow"
+            svc.product_map = {"BTC": 2, "BTC-USD": 2}
+            svc._market_cache = {
+                2: SimpleNamespace(
+                    product_id=2,
+                    book_info=SimpleNamespace(
+                        size_increment=str(int(0.00005 * 1e18)),
+                        price_increment_x18=str(int(1.0 * 1e18)),
+                        min_size=str(int(100.0 * 1e18)),
+                    ),
+                )
+            }
+            svc._market_cache_ts = 9999999999.0
+
+            ok = await svc.open_position(
+                symbol="BTC-USD",
+                direction="LONG",
+                entry_price=100.0,
+                notional_usd=105.0,
+                tp_price=115.0,
+                sl_price=95.0,
+                leverage=5,
+                contracts=0.1,
+                approved_risk_usd=0.50,
+                planned_risk_usd=0.50,
+            )
+            assert ok is True
+            pos = svc.active_positions["BTC-USD"]
+            assert pos["max_pnl_usd"] == 0.0
+            assert pos["max_mfe_r"] == 0.0
+            assert pos["min_pnl_usd"] == 0.0
+            assert pos["min_mae_r"] == 0.0
+
+            # 1) Adverse dip: 98.2 -> pnl=-0.18, r=-0.36R
+            await svc.check_and_update_positions("BTC-USD", current_price=98.2)
+            assert pos["min_pnl_usd"] == pytest.approx(-0.18)
+            assert pos["min_mae_r"] == pytest.approx(-0.36)
+            assert pos["max_pnl_usd"] == 0.0
+            assert pos["max_mfe_r"] == 0.0
+
+            # 2) Peak rally: 111.7 -> pnl=+1.17, r=+2.34R
+            await svc.check_and_update_positions("BTC-USD", current_price=111.7)
+            assert pos["max_pnl_usd"] == pytest.approx(1.17)
+            assert pos["max_mfe_r"] == pytest.approx(2.34)
+            assert pos["min_pnl_usd"] == pytest.approx(-0.18)
+            assert pos["min_mae_r"] == pytest.approx(-0.36)
+
+            # 3) Partial pullback: 105.6 -> current +0.56 (+1.12R), extremes retained
+            await svc.check_and_update_positions("BTC-USD", current_price=105.6)
+            assert pos["max_pnl_usd"] == pytest.approx(1.17)
+            assert pos["min_pnl_usd"] == pytest.approx(-0.18)
+
+            # Verify Telegram dash_positions card shows compact max / min
+            lbl = TelegramBotListener(svc)
+            with patch("services.copy_trading_dispatcher.copy_trading_dispatcher.positions_store.get_user_positions", return_value={}):
+                card_text, _ = await lbl._get_positions_payload("1", True)
+            assert "(max +$1.17 / +2.34R | min -$0.18 / -0.36R)" in card_text
+
+            # Verify fallback when legacy position has no max_*/min_* fields
+            svc.active_positions["ETH-USD"] = {
+                "symbol": "ETH-USD",
+                "direction": "SHORT",
+                "entry_price": 100.0,
+                "current_price": 99.0,
+                "contracts": 0.5,
+                "notional_usd": 50.0,
+                "sl_price": 102.0,
+                "tp_price": 94.0,
+                "planned_risk_usd": 1.0,
+            }
+            with patch("services.copy_trading_dispatcher.copy_trading_dispatcher.positions_store.get_user_positions", return_value={}):
+                fallback_text, _ = await lbl._get_positions_payload("1", True)
+            assert "(max +$0.50 / +0.50R | min +$0.50 / +0.50R)" in fallback_text
+            del svc.active_positions["ETH-USD"]
+
+            # Verify close writes max_mfe_r, max_pnl_usd, min_mae_r, min_pnl_usd to trade_journal.json
+            closed_ok, _ = await svc.force_close_position("BTC-USD", bypass_check=True)
+            assert closed_ok is True
+            journal = StateStore.load("data/memory/trade_journal.json", default=[])
+            assert len(journal) >= 1
+            last = journal[-1]
+            assert last["max_pnl_usd"] == pytest.approx(1.17)
+            assert last["max_mfe_r"] == pytest.approx(2.34)
+            assert last["min_pnl_usd"] == pytest.approx(-0.18)
+            assert last["min_mae_r"] == pytest.approx(-0.36)
+
+        # Verify sync_with_exchange restores saved max/min metrics
+        StateStore.save(
+            "data/memory/active_positions.json",
+            {
+                "SOL-USD": {
+                    "symbol": "SOL-USD",
+                    "direction": "LONG",
+                    "entry_price": 100.0,
+                    "sl_price": 95.0,
+                    "tp_price": 115.0,
+                    "max_pnl_usd": 4.2,
+                    "max_mfe_r": 2.1,
+                    "min_pnl_usd": -0.4,
+                    "min_mae_r": -0.2,
+                    "max_favorable_excursion_r": 2.1,
+                    "sl_digest": "0xsl",
+                }
+            },
+        )
+        svc.active_positions = {}
+        svc.get_active_positions = AsyncMock(
+            return_value=[{"symbol": "SOL-USD", "direction": "LONG", "entry_price": 100.0, "amount": 1.1, "size_usd": 110.0, "leverage": 5}]
+        )
+        svc.client = MagicMock()
+        svc.client.market.get_open_trigger_orders.return_value = SimpleNamespace(orders=[])
+        with patch.object(config, "SHADOW_MODE", False):
+            await svc.sync_with_exchange(is_startup=True)
+        sol = svc.active_positions["SOL-USD"]
+        assert sol["max_pnl_usd"] == pytest.approx(4.2)
+        assert sol["max_mfe_r"] == pytest.approx(2.1)
+        assert sol["min_pnl_usd"] == pytest.approx(-0.4)
+        assert sol["min_mae_r"] == pytest.approx(-0.2)
+    finally:
+        StateStore._base_dir_override = prev_override
+
+
+def test_tradfi_weekend_guard_schedule_and_crypto_exemption():
+    from datetime import datetime, timezone
+    from core.config import is_tradfi_weekend_closed
+
+    with patch.object(config, "ENABLE_TRADFI_WEEKEND_GUARD", True):
+        # Friday 20:59 UTC -> still open
+        fri_open = datetime(2026, 11, 27, 20, 59, tzinfo=timezone.utc)
+        assert is_tradfi_weekend_closed("QQQ-USD", fri_open)[0] is False
+        assert is_tradfi_weekend_closed("XAUT-USD", fri_open)[0] is False
+
+        # Friday 21:00 UTC -> closed for all TradFi
+        fri_closed = datetime(2026, 11, 27, 21, 0, tzinfo=timezone.utc)
+        assert is_tradfi_weekend_closed("QQQ-USD", fri_closed)[0] is True
+        assert is_tradfi_weekend_closed("SPY-USD", fri_closed)[0] is True
+        assert is_tradfi_weekend_closed("XAUT-USD", fri_closed)[0] is True
+
+        # Saturday -> TradFi blocked, 24/7 crypto open
+        sat = datetime(2026, 11, 28, 14, 0, tzinfo=timezone.utc)
+        assert is_tradfi_weekend_closed("QQQ-USD", sat)[0] is True
+        assert is_tradfi_weekend_closed("XAUT-USD", sat)[0] is True
+        for crypto in ("BTC-USD", "ETH-USD", "SOL-USD", "ZEC-USD", "HYPE-USD", "XRP-USD"):
+            assert is_tradfi_weekend_closed(crypto, sat)[0] is False
+
+        # Sunday 22:59 UTC -> all TradFi still closed
+        sun_late = datetime(2026, 11, 29, 22, 59, tzinfo=timezone.utc)
+        assert is_tradfi_weekend_closed("QQQ-USD", sun_late)[0] is True
+        assert is_tradfi_weekend_closed("XAUT-USD", sun_late)[0] is True
+
+        # Sunday 23:15 UTC -> Commodities/FX (XAUT) open at 23:00 UTC, US Equities (QQQ/SPY) stay closed until Mon 00:00 UTC
+        sun_fx_open = datetime(2026, 11, 29, 23, 15, tzinfo=timezone.utc)
+        assert is_tradfi_weekend_closed("XAUT-USD", sun_fx_open)[0] is False
+        assert is_tradfi_weekend_closed("QQQ-USD", sun_fx_open)[0] is True
+        assert is_tradfi_weekend_closed("SPY-USD", sun_fx_open)[0] is True
+
+        # Monday 00:00 UTC & Wednesday -> all open
+        mon_open = datetime(2026, 11, 30, 0, 0, tzinfo=timezone.utc)
+        wed_open = datetime(2026, 12, 2, 15, 0, tzinfo=timezone.utc)
+        assert is_tradfi_weekend_closed("QQQ-USD", mon_open)[0] is False
+        assert is_tradfi_weekend_closed("XAUT-USD", mon_open)[0] is False
+        assert is_tradfi_weekend_closed("QQQ-USD", wed_open)[0] is False
+
+
+@pytest.mark.asyncio
+async def test_tradfi_weekend_guard_pipeline_zero_llm_and_position_close_allowed(tmp_path):
+    from core.state_store import StateStore
+    from core.pipeline import TradingPipeline
+    from core.strategy_router import StrategyProfile
+
+    mock_agents = MagicMock()
+    for name in ["candle", "orderbook", "oi_funding", "news", "indicator"]:
+        ag = getattr(mock_agents, name)
+        ag.name = name
+        ag.analyze = AsyncMock(return_value={"signal": "BUY", "confidence": 80})
+    mock_agents.bull.analyze = AsyncMock(return_value={"signal": "BUY", "summary": "bull"})
+    mock_agents.bear.analyze = AsyncMock(return_value={"signal": "HOLD", "summary": "bear"})
+    mock_agents.ceo.analyze = AsyncMock(return_value={"decision": "HOLD", "conviction": 50, "reasoning": "Hold"})
+    mock_agents.scanner.analyze = AsyncMock(return_value={"proceed": True})
+    mock_agents.risk = MagicMock()
+    mock_agents.risk.is_pre_debate_viable = MagicMock(return_value=(True, "OK"))
+    mock_agents.memory = MagicMock()
+    mock_agents.memory.get_recent_context.return_value = []
+    mock_agents.reflector = MagicMock()
+    mock_agents.reflector.get_lessons.return_value = []
+
+    mock_services = MagicMock()
+    mock_services.logger = MagicMock()
+    mock_services.trading_service.active_positions = {}
+    mock_services.trading_service.get_market_limits = AsyncMock(return_value={"size_increment": 0.01, "price_increment": 0.01})
+    mock_services.trading_service.get_portfolio_summary = AsyncMock(return_value={"total_usd": 120.0, "total_balance": 120.0})
+    mock_services.fetcher.fetch_all_market_data = AsyncMock(return_value={
+        "price_data": {"current_price": 500.0, "timestamp": 1700000000.0},
+        "indicators": {"ema_20": 495.0, "atr_14": 2.0, "current_price": 500.0},
+        "multi_timeframe": {},
+    })
+
+    pipe = TradingPipeline(mock_agents, mock_services, "nado")
+    pipe.data_guard = MagicMock()
+    pipe.data_guard.validate.return_value = (True, "OK")
+
+    # 1. Weekend: QQQ-USD and XAUT-USD blocked before fetch/LLM; BTC-USD passes
+    summaries = []
+
+    def _weekend_mock(sym, now_utc=None):
+        base = sym.split("-")[0].upper()
+        if base in ("QQQ", "XAUT"):
+            return True, "Weekend closed"
+        return False, ""
+
+    with patch("core.pipeline.is_tradfi_weekend_closed", side_effect=_weekend_mock), patch("core.strategy_router.StrategyRouter.evaluate") as mock_router:
+        mock_router.return_value = StrategyProfile(
+            has_directional_signal=True,
+            strategy_mode="TREND_FOLLOWING",
+            direction_bias="LONG",
+            reasoning="Trend",
+        )
+        ok_qqq = await pipe.evaluate_candidate("QQQ-USD", cycle_number=1, scan_summaries=summaries)
+        ok_xaut = await pipe.evaluate_candidate("XAUT-USD", cycle_number=1, scan_summaries=summaries)
+        assert ok_qqq is False and ok_xaut is False
+        assert mock_services.fetcher.fetch_all_market_data.call_count == 0
+        assert mock_agents.news.analyze.call_count == 0
+        assert mock_agents.bull.analyze.call_count == 0
+        assert mock_agents.ceo.analyze.call_count == 0
+        assert all("TRADFI_WEEKEND_CLOSED" in s["reason"] for s in summaries)
+
+        # BTC-USD proceeds normally on weekend
+        await pipe.evaluate_candidate("BTC-USD", cycle_number=2, scan_summaries=summaries)
+        assert mock_agents.bull.analyze.call_count == 1
+        assert mock_agents.ceo.analyze.call_count == 1
+
+    # 2. Weekday: QQQ-USD passes cleanly
+    mock_agents.bull.analyze.reset_mock()
+    mock_agents.ceo.analyze.reset_mock()
+    with patch("core.pipeline.is_tradfi_weekend_closed", return_value=(False, "")), patch("core.strategy_router.StrategyRouter.evaluate") as mock_router:
+        mock_router.return_value = StrategyProfile(
+            has_directional_signal=True,
+            strategy_mode="TREND_FOLLOWING",
+            direction_bias="LONG",
+            reasoning="Trend",
+        )
+        await pipe.evaluate_candidate("QQQ-USD", cycle_number=3, scan_summaries=summaries)
+        assert mock_agents.bull.analyze.call_count == 1
+        assert mock_agents.ceo.analyze.call_count == 1
+
+    # 3. Already-open TradFi position monitoring / SL close NEVER blocked on weekends
+    prev_override = StateStore._base_dir_override
+    StateStore._base_dir_override = str(tmp_path)
+    try:
+        with patch.object(config, "SHADOW_MODE", True), patch.object(config, "SHADOW_VIRTUAL_EQUITY_USD", 120.0):
+            svc = NadoTradingService(nado_client=None)
+            svc.is_connected = True
+            svc.active_positions["QQQ-USD"] = {
+                "symbol": "QQQ-USD",
+                "direction": "LONG",
+                "entry_price": 500.0,
+                "current_price": 494.0,
+                "contracts": 0.2,
+                "sl_price": 495.0,
+                "tp_price": 515.0,
+                "planned_risk_usd": 1.0,
+                "is_shadow": True,
+                "is_virtual": True,
+                "sl_protection_mode": "SOFTWARE_ONLY",
+            }
+            reports = await svc.check_and_update_positions("QQQ-USD", current_price=494.0)
+            assert len(reports) == 1
+            assert "QQQ-USD" not in svc.active_positions
+    finally:
+        StateStore._base_dir_override = prev_override

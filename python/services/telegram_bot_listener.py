@@ -305,6 +305,24 @@ class TelegramBotListener:
 
         return text, {"inline_keyboard": buttons}
 
+    @staticmethod
+    def _format_excursion_suffix(pos: Dict[str, Any], pnl_usd: float, r_mult: float) -> str:
+        def _fmt_usd(v: float) -> str:
+            return f"{'+' if v >= 0 else '-'}${abs(v):.2f}"
+
+        raw_max_pnl = pos.get("max_pnl_usd")
+        raw_max_r = pos.get("max_mfe_r")
+        if raw_max_r is None:
+            raw_max_r = pos.get("max_favorable_excursion_r")
+        raw_min_pnl = pos.get("min_pnl_usd")
+        raw_min_r = pos.get("min_mae_r")
+
+        max_pnl = max(float(raw_max_pnl), pnl_usd) if raw_max_pnl is not None else pnl_usd
+        max_r = max(float(raw_max_r), r_mult) if raw_max_r is not None else r_mult
+        min_pnl = min(float(raw_min_pnl), pnl_usd) if raw_min_pnl is not None else pnl_usd
+        min_r = min(float(raw_min_r), r_mult) if raw_min_r is not None else r_mult
+        return f"(max {_fmt_usd(max_pnl)} / {max_r:+.2f}R | min {_fmt_usd(min_pnl)} / {min_r:+.2f}R)"
+
     async def _get_positions_payload(self, chat_id: str, is_admin: bool) -> Tuple[str, dict]:
         from services.copy_trading_dispatcher import copy_trading_dispatcher
         sub_positions = copy_trading_dispatcher.positions_store.get_user_positions(chat_id)
@@ -369,12 +387,14 @@ class TelegramBotListener:
                     phase_str = f"Ожидание {be_trig_r:.2f}R ⏳"
 
                 is_in_profit = pnl_usd > 0
+                excursion_str = self._format_excursion_suffix(pos, pnl_usd, r_mult)
+                pnl_signed = f"{'+' if pnl_usd >= 0 else '-'}${abs(pnl_usd):.2f}"
 
                 lines.append(
                     f"{icon} *{sym}* (`{direction}` │ `{risk_mode_name}`)\n"
                     f"  • *Объем позиции:*        `${notional:,.2f}` (`{contracts:.4f}` контр.)\n"
                     f"  • *Точка входа:*          `${entry_price:,.2f}` │ *Текущая:* `${mark_price:,.2f}`\n"
-                    f"  • *Плавающий PnL:*        `${pnl_usd:+.2f}` ({pnl_pct:+.2f}%) │ `{r_mult:+.2f} R`\n"
+                    f"  • *Плавающий PnL:*        `{pnl_signed}` (`{r_mult:+.2f}R`) `{excursion_str}`\n"
                     f"  • *Stop-Loss:*            `${sl_price:,.2f}`\n"
                     f"  • *Take-Profit:*          `${tp_price:,.2f}` (`{tp_r_target:.1f}R`)\n"
                     f"  • *Фаза Sentinel:*        `{phase_str}`\n"
@@ -485,12 +505,14 @@ class TelegramBotListener:
                 phase_str = "Fixed Structural SL (до TP) 🛡"
 
             is_in_profit = pnl_usd > 0
+            excursion_str = self._format_excursion_suffix(pos, pnl_usd, r_mult)
+            pnl_signed = f"{'+' if pnl_usd >= 0 else '-'}${abs(pnl_usd):.2f}"
 
             lines.append(
                 f"{icon} *{sym}* (`{direction}`)\n"
                 f"  • *Объем позиции:*        `${notional:,.2f}` (`{contracts:.4f}` контр.)\n"
                 f"  • *Точка входа:*          `${entry_price:,.2f}` │ *Текущая:* `${mark_price:,.2f}`\n"
-                f"  • *Плавающий PnL:*        `${pnl_usd:+.2f}` ({pnl_pct:+.2f}%) │ `{r_mult:+.2f} R`\n"
+                f"  • *Плавающий PnL:*        `{pnl_signed}` (`{r_mult:+.2f}R`) `{excursion_str}`\n"
                 f"  • *Stop-Loss (Fixed):*    `${sl_price:,.2f}`\n"
                 f"  • *Take-Profit:*          `${tp_price:,.2f}`\n"
                 f"  • *Фаза Sentinel:*        `{phase_str}`\n"

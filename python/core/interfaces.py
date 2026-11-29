@@ -32,7 +32,8 @@ class BaseTradingService(ABC):
         atr_value: float = 0.0,
         max_slippage_pct: Optional[float] = None,
         approved_risk_usd: float = 0.0,
-        taker_fee_pct: float = 0.0005
+        taker_fee_pct: float = 0.0005,
+        **kwargs: Any
     ) -> bool:
         """Opens a new position on the exchange."""
         pass

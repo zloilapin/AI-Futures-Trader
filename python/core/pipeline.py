@@ -13,6 +13,7 @@ from core.config import (
     CLOB_SAFE_BUMP_USD,
     CLOB_SAFE_BUMP_MAJORS_USD,
     MACRO_LEADER_EXEMPT_ASSETS,
+    is_tradfi_weekend_closed,
 )
 from core.diagnostics import tracker
 from core.strategy_router import StrategyRouter, StrategyProfile
@@ -461,6 +462,30 @@ class TradingPipeline:
                         rejection_reason=msg
                     )
                     log_retest_failure(f"SAME_SYMBOL_ACTIVE_VETO: {msg}")
+                    return False
+
+                is_tradfi_closed, tradfi_reason = is_tradfi_weekend_closed(symbol)
+                if is_tradfi_closed:
+                    print(f"⏸️ Пропуск {symbol}. Причина: TRADFI_WEEKEND_CLOSED ({tradfi_reason}). Экономим 0 токенов LLM.")
+                    self.services.logger.info(f"[System_Core] TRADFI_WEEKEND_CLOSED | {symbol} | {tradfi_reason}")
+                    scan_summaries.append({"symbol": symbol, "status": "⏸ Закрыт (Выходные)", "reason": f"TRADFI_WEEKEND_CLOSED ({tradfi_reason})"})
+                    if hasattr(tracker, "record_rejection"):
+                        try:
+                            tracker.record_rejection("TRADFI_WEEKEND_CLOSED")
+                        except Exception:
+                            pass
+                    self._record_candidate_snapshot(
+                        candidate_id=candidate_id,
+                        symbol=symbol,
+                        cycle_number=cycle_number,
+                        macro_regime=detected_regime if 'detected_regime' in locals() else "UNKNOWN",
+                        profile=profile if 'profile' in locals() else "BALANCED",
+                        stage="TRADFI_WEEKEND_GUARD",
+                        final_action="REJECTED",
+                        rejection_tag="TRADFI_WEEKEND_CLOSED",
+                        rejection_reason=tradfi_reason
+                    )
+                    log_retest_failure(f"TRADFI_WEEKEND_CLOSED: {tradfi_reason}")
                     return False
 
                 print(f"\n🔍 ПОЛНЫЙ АНАЛИЗ (15m, 1H, 4H) NADO DEX: {symbol}" + (" [PULLBACK_RETEST]" if is_retest else ""))
@@ -2515,8 +2540,10 @@ class TradingPipeline:
 
         for symbol in radar_symbols:
             base_sym = symbol.split("-")[0].upper()
-            # 1. Отсекаем уже открытые активы
+            # 1. Отсекаем уже открытые активы и закрытые TradFi на выходных (0 токенов)
             if symbol in active_positions or base_sym in active_bases:
+                continue
+            if is_tradfi_weekend_closed(symbol)[0]:
                 continue
 
             if now_ts < self._fast_radar_cooldowns.get(symbol, 0):
@@ -3160,6 +3187,9 @@ class TradingPipeline:
                     f"[PullbackWatchlist] 🧹 {symbol} уже находится в активных позициях. Удален из мониторинга."
                 )
                 symbols_to_delete.append(symbol)
+                continue
+
+            if is_tradfi_weekend_closed(symbol)[0]:
                 continue
 
             # 1. Stale signal check (TTL Expiration)

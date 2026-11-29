@@ -1,5 +1,6 @@
 import os
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal, Dict, Any, Optional, Tuple
 from pydantic import Field, SecretStr
@@ -209,6 +210,10 @@ class Settings(BaseSettings):
     M2_MAX_DD_HALT_PCT: float = Field(default=60.0)
     M2_SLIPPAGE_PCT: float = Field(default=0.0005)
     M2_TAKER_FEE_PER_SIDE: float = Field(default=0.00035)
+    ENABLE_TRADFI_WEEKEND_GUARD: bool = Field(
+        default=True,
+        description="Deterministically block TradFi scans and LLM debates during weekend market closures."
+    )
 
     model_config = SettingsConfigDict(
         env_file=".env", 
@@ -240,6 +245,51 @@ CLOB_MIN_NOTIONAL_USD: float = 101.0
 CLOB_SAFE_BUMP_USD: float = 105.50
 CLOB_SAFE_BUMP_MAJORS_USD: float = 108.50
 MACRO_LEADER_EXEMPT_ASSETS: Tuple[str, ...] = ("BTC", "ETH", "XAUT", "PAXG", "QQQ")
+TRADFI_EQUITY_ASSETS: Tuple[str, ...] = (
+    "QQQ", "SPY", "DIA", "IWM", "NVDA", "AAPL", "MSFT", "TSLA", "META", "AMZN", "GOOGL", "MSTR", "COIN", "SPX", "NDX"
+)
+TRADFI_COMMODITY_FX_ASSETS: Tuple[str, ...] = (
+    "XAUT", "PAXG", "GOLD", "XAU", "XAG", "SILVER", "OIL", "WTI", "BRENT", "EUR", "GBP", "JPY", "AUD", "CAD", "CHF", "FX"
+)
+TRADFI_ASSETS: Tuple[str, ...] = TRADFI_EQUITY_ASSETS + TRADFI_COMMODITY_FX_ASSETS
+
+
+def is_tradfi_weekend_closed(symbol: str, now_utc: Optional[datetime] = None) -> Tuple[bool, str]:
+    """
+    Deterministic TradFi weekend closure check (0 LLM tokens).
+    Blocks new scans/debates ONLY (never blocks position management/SL/TP/close):
+      - All TradFi assets: closed Fri 21:00 UTC -> Sun 23:00 UTC.
+      - US equities / ETFs (e.g. QQQ-USD, SPY-USD): closed through Mon 00:00 UTC.
+      - 24/7 crypto assets (BTC, ETH, SOL, ZEC, HYPE, XRP, etc.): never blocked.
+    """
+    if not bool(getattr(config, "ENABLE_TRADFI_WEEKEND_GUARD", True)):
+        return False, ""
+
+    base_sym = str(symbol or "").upper().replace("/", "-").split("-")[0].strip()
+    if not base_sym or base_sym not in TRADFI_ASSETS:
+        return False, ""
+
+    if now_utc is None:
+        dt_utc = datetime.now(timezone.utc)
+    elif now_utc.tzinfo is None:
+        dt_utc = now_utc.replace(tzinfo=timezone.utc)
+    else:
+        dt_utc = now_utc.astimezone(timezone.utc)
+
+    wd = dt_utc.weekday()  # 0=Mon .. 4=Fri, 5=Sat, 6=Sun
+    hr = dt_utc.hour
+    ts_label = dt_utc.strftime("%a %H:%M UTC")
+
+    if base_sym in TRADFI_EQUITY_ASSETS:
+        is_closed = (wd == 4 and hr >= 21) or (wd in (5, 6))
+        if is_closed:
+            return True, f"US Equities/ETF market closed ({base_sym} at {ts_label}; opens Mon 00:00 UTC)"
+        return False, ""
+
+    is_closed = (wd == 4 and hr >= 21) or (wd == 5) or (wd == 6 and hr < 23)
+    if is_closed:
+        return True, f"TradFi Commodity/FX market closed ({base_sym} at {ts_label}; opens Sun 23:00 UTC)"
+    return False, ""
 
 
 # ═════════════════════════════════════════════════════════════════════════════
