@@ -672,7 +672,7 @@ class NadoTradingService(BaseTradingService):
         direction: str, 
         entry_price: float, 
         notional_usd: float, 
-        tp_price: float, 
+        tp_price: Optional[float], 
         sl_price: float, 
         leverage: int, 
         original_thesis: str = "", 
@@ -697,6 +697,16 @@ class NadoTradingService(BaseTradingService):
         macro_range_score: float = 0.0,
         use_software_tpsl: bool = False,
         software_sl_tp_only: bool = False,
+        execution_mode: str = "NATIVE_TPSL",
+        entry_type: str = "DIRECT_SCAN",
+        strategy_engine: str = "V1_CHOCH",
+        open_tail: bool = False,
+        highest_4h_high: Optional[float] = None,
+        lowest_4h_low: Optional[float] = None,
+        last_chandelier_bar_ts: int = 0,
+        atr14_4h: Optional[float] = None,
+        m2_entry_fee_usd: Optional[float] = None,
+        m2_tier: Optional[str] = None,
         **kwargs
     ) -> bool:
         """Submits an EIP-712 signed order to Nado Gateway."""
@@ -784,6 +794,14 @@ class NadoTradingService(BaseTradingService):
             self.last_execution_status = "INVALID_SIZE"
             self.last_execution_details = {"reason": "INVALID_CONTRACTS", "contracts": contracts}
             return False
+        resolved_engine = str(strategy_engine or kwargs.get("strategy_engine") or "V1_CHOCH").strip().upper()
+        is_open_tail = bool(open_tail or kwargs.get("open_tail") or resolved_engine == "M2_SQUEEZE" or tp_price is None)
+        if tp_price is None:
+            tp_price = 0.0
+        else:
+            tp_price = float(tp_price)
+            if is_open_tail and tp_price <= 0:
+                tp_price = 0.0
         if not math.isfinite(tp_price) or tp_price < 0:
             logger.error(f"[NadoTradingService] ❌ Refusing execution: invalid tp_price ({tp_price}).")
             self.last_execution_status = "REJECTED_BY_EXCHANGE"
@@ -854,7 +872,6 @@ class NadoTradingService(BaseTradingService):
         actual_filled_x18 = 0
         
         try:
-            import time
             import asyncio
             from nado_protocol.engine_client.types.execute import PlaceOrderParams, OrderParams
             from nado_protocol.utils.bytes32 import subaccount_to_hex
@@ -890,9 +907,24 @@ class NadoTradingService(BaseTradingService):
                     self.last_execution_details = {"reason": "DUPLICATE_POSITION", "symbol": symbol, "active_key": pos_k}
                     return False
 
-            # Enforce Minimum Viable Floor ($35.00) in both Shadow and Live modes
+            is_hybrid_sub100 = bool(getattr(config, "ENABLE_HYBRID_SUB100", True)) and (
+                str(execution_mode or "").strip().upper() == "HYBRID_SOFTWARE_SL"
+                or bool(use_software_tpsl or software_sl_tp_only)
+            )
+            resolved_execution_mode = "HYBRID_SOFTWARE_SL" if is_hybrid_sub100 else (
+                str(execution_mode or "NATIVE_TPSL").strip().upper() or "NATIVE_TPSL"
+            )
+            resolved_entry_type = str(
+                entry_type or ("PULLBACK_RETEST" if kwargs.get("is_pullback_retest") else "DIRECT_SCAN")
+            ).strip().upper() or "DIRECT_SCAN"
+
+            # Enforce Minimum Viable Floor ($45.00 for Tier B Hybrid, else MIN_NOTIONAL_FLOOR_USD)
             final_notional = float(notional_usd if notional_usd > 0 else (contracts * entry_price))
-            min_viable_floor = float(getattr(config, "MIN_NOTIONAL_FLOOR_USD", 35.0) or 35.0)
+            min_viable_floor = (
+                float(getattr(config, "HYBRID_MIN_NOTIONAL_USD", 45.0) or 45.0)
+                if is_hybrid_sub100
+                else float(getattr(config, "MIN_NOTIONAL_FLOOR_USD", 35.0) or 35.0)
+            )
             if min_viable_floor > 0 and final_notional < min_viable_floor:
                 logger.error(
                     f"[NadoTradingService] ❌ Order notional (${final_notional:.2f}) "
@@ -909,18 +941,20 @@ class NadoTradingService(BaseTradingService):
             # Level 4: Shadow Mode (Simulated Execution on live market data without on-chain capital risk)
             if getattr(config, "SHADOW_MODE", False):
                 mock_digest = f"0xshadow_{int(time.time()*1000):x}_{product_id}"
+                is_sw_shadow = bool(is_hybrid_sub100 or use_software_tpsl or software_sl_tp_only or final_notional < 100.0)
                 logger.info(
                     f"[NadoTradingService] 👻 [SHADOW MODE] Virtual order executed: {direction} {contracts} {symbol} "
-                    f"at ${entry_price:.4f} (Notional: ${notional_usd:.2f}, L={leverage}x). Mock Digest: {mock_digest}"
+                    f"at ${entry_price:.4f} (Notional: ${final_notional:.2f}, Mode={resolved_execution_mode}, "
+                    f"Entry={resolved_entry_type}, L={leverage}x). Mock Digest: {mock_digest}"
                 )
-                self.active_positions[symbol] = validate_and_clamp_params({
+                shadow_pos_payload = {
                     "position_id": f"{symbol}_{int(time.time()*1000)}",
                     "symbol": symbol,
                     "direction": direction,
                     "entry_price": entry_price,
                     "current_price": entry_price,
                     "contracts": contracts,
-                    "notional_usd": notional_usd,
+                    "notional_usd": final_notional,
                     "tp_price": tp_price,
                     "sl_price": sl_price,
                     "initial_sl": sl_price,
@@ -934,23 +968,36 @@ class NadoTradingService(BaseTradingService):
                     "entry_timestamp": time.time(),
                     "original_thesis": original_thesis,
                     "strategy_mode": strategy_mode,
-                    "is_anti_bot": bool(getattr(config, "ANTI_BOT_MODE", False) or strategy_mode == "MEAN_REVERSION"),
+                    "strategy_engine": resolved_engine,
+                    "open_tail": is_open_tail,
+                    "highest_4h_high": highest_4h_high if highest_4h_high is not None else kwargs.get("highest_4h_high"),
+                    "lowest_4h_low": lowest_4h_low if lowest_4h_low is not None else kwargs.get("lowest_4h_low"),
+                    "last_chandelier_bar_ts": int(last_chandelier_bar_ts or kwargs.get("last_chandelier_bar_ts") or 0),
+                    "atr14_4h": float(atr14_4h) if atr14_4h is not None else float(kwargs.get("atr14_4h") or atr_value or 0.0),
+                    "is_anti_bot": False if is_open_tail else bool(getattr(config, "ANTI_BOT_MODE", False) or strategy_mode == "MEAN_REVERSION"),
                     "macro_regime": macro_regime,
                     "entry_quality": entry_quality,
                     "approved_risk_usd": approved_risk_usd,
+                    "planned_risk_usd": planned_risk_usd if planned_risk_usd > 0 else approved_risk_usd,
                     "is_shadow": True,
                     "is_virtual": True,
-                    "three_stage_trailing": True,
-                    "half_risk_activation_r": 0.75,
-                    "be_activation_r": 1.15,
-                    "use_software_tpsl": bool(use_software_tpsl or software_sl_tp_only or notional_usd < 100.0),
-                    "software_sl_tp_only": bool(use_software_tpsl or software_sl_tp_only or notional_usd < 100.0),
-                    "sl_protection_mode": "SOFTWARE_ONLY" if (use_software_tpsl or software_sl_tp_only or notional_usd < 100.0) else "EXCHANGE_PROTECTED",
-                    "protection_state": "SOFTWARE_PROTECTED" if (use_software_tpsl or software_sl_tp_only or notional_usd < 100.0) else "NATIVE_SL_CONFIRMED"
-                })
+                    "execution_mode": resolved_execution_mode,
+                    "entry_type": resolved_entry_type,
+                    "three_stage_trailing": False,
+                    "use_software_tpsl": is_sw_shadow,
+                    "software_sl_tp_only": is_sw_shadow,
+                    "sl_protection_mode": "SOFTWARE_ONLY" if is_sw_shadow else "EXCHANGE_PROTECTED",
+                    "protection_state": "SOFTWARE_PROTECTED" if is_sw_shadow else "NATIVE_SL_CONFIRMED",
+                }
+                if m2_entry_fee_usd is not None:
+                    shadow_pos_payload["entry_fee_usd"] = float(m2_entry_fee_usd)
+                if m2_tier:
+                    shadow_pos_payload["m2_tier"] = str(m2_tier)
+                self.active_positions[symbol] = validate_and_clamp_params(shadow_pos_payload)
+                self._save_positions()
                 self._save_state()
                 self.last_execution_status = "FILLED"
-                self.last_execution_details = {"symbol": symbol, "direction": direction, "shadow": True}
+                self.last_execution_details = {"symbol": symbol, "direction": direction, "shadow": True, "execution_mode": resolved_execution_mode}
                 return True
                 
             params_dict = self._get_market_parameters(product_id)
@@ -977,9 +1024,10 @@ class NadoTradingService(BaseTradingService):
             slip_buffer = min(0.005, max(0.0005, slip_buffer))
             
             # Lever 3: Dynamic OrderType selection (Maker / Post-Only vs Taker IOC)
+            # Tier B HYBRID_SOFTWARE_SL always bypasses POST_ONLY and submits IOC immediately.
             is_breakout_mode = strategy_mode in ["BREAKOUT", "VOLATILITY_MOMENTUM", "VOLUME_EXPLOSION"]
             enable_maker = bool(getattr(config, "ENABLE_MAKER_LIMIT_ENTRY", True))
-            use_maker_entry = enable_maker and not is_breakout_mode and strategy_mode in ["TREND_FOLLOWING", "MEAN_REVERSION"]
+            use_maker_entry = (not is_hybrid_sub100) and enable_maker and not is_breakout_mode and strategy_mode in ["TREND_FOLLOWING", "MEAN_REVERSION"]
 
             price_inc_float = float(Decimal(price_increment) / Decimal(10**18)) if price_increment > 0 else 0.0001
             if use_maker_entry:
@@ -1042,7 +1090,7 @@ class NadoTradingService(BaseTradingService):
             from core.config import CLOB_MIN_NOTIONAL_USD
             order_limit_price = final_limit_price
             current_order_contracts = float(Decimal(abs_amount_x18) / Decimal(10**18))
-            if order_limit_price > 0 and (current_order_contracts * order_limit_price) < CLOB_MIN_NOTIONAL_USD:
+            if (not is_hybrid_sub100) and order_limit_price > 0 and (current_order_contracts * order_limit_price) < CLOB_MIN_NOTIONAL_USD:
                 size_inc_float = float(Decimal(size_increment) / Decimal(10**18))
                 if size_inc_float > 0 and (notional_usd >= 95.0 or (current_order_contracts * order_limit_price) >= 35.0):
                     needed_contracts = math.ceil(CLOB_MIN_NOTIONAL_USD / order_limit_price / size_inc_float) * size_inc_float
@@ -1111,7 +1159,11 @@ class NadoTradingService(BaseTradingService):
                 return False
 
             is_production_mode = getattr(config, "SHADOW_MODE", False) or getattr(config, "NADO_LIVE_TRADING_ENABLED", False) or getattr(config, "LIVE_TRADING_ENABLED", False)
-            min_viable_floor = float(getattr(config, "MIN_NOTIONAL_FLOOR_USD", 35.0) or 35.0) if is_production_mode else 0.0
+            min_viable_floor = (
+                float(getattr(config, "HYBRID_MIN_NOTIONAL_USD", 45.0) or 45.0)
+                if is_hybrid_sub100
+                else (float(getattr(config, "MIN_NOTIONAL_FLOOR_USD", 35.0) or 35.0) if is_production_mode else 0.0)
+            )
 
             if min_viable_floor > 0 and final_notional < min_viable_floor:
                 logger.error(
@@ -1127,7 +1179,7 @@ class NadoTradingService(BaseTradingService):
                 return False
 
             clob_notional = final_contracts * final_limit_price
-            if is_production_mode and not getattr(config, "SHADOW_MODE", False) and clob_notional < 100.0:
+            if (not is_hybrid_sub100) and is_production_mode and not getattr(config, "SHADOW_MODE", False) and clob_notional < 100.0:
                 logger.error(
                     f"[NadoTradingService] ❌ Order notional (${clob_notional:.2f}) "
                     f"is below Nado exchange CLOB min_size ($100.00). Refusing order placement."
@@ -1386,7 +1438,7 @@ class NadoTradingService(BaseTradingService):
                             ioc_price_x18 = ((ioc_price_x18 + price_increment - 1) // price_increment) * price_increment
                         
                         final_limit_price = float(Decimal(ioc_price_x18) / Decimal(10**18))
-                        if final_limit_price > 0 and (float(Decimal(abs(amount_x18)) / Decimal(10**18)) * final_limit_price) < CLOB_MIN_NOTIONAL_USD:
+                        if final_limit_price > 0 and (float(Decimal(abs(amount_x18)) / Decimal(10**18)) * final_limit_price) < CLOB_MIN_NOTIONAL_USD and (not is_hybrid_sub100):
                             size_inc_float = float(Decimal(size_increment) / Decimal(10**18))
                             if size_inc_float > 0:
                                 cur_cntr = float(Decimal(abs(amount_x18)) / Decimal(10**18))
@@ -1636,7 +1688,7 @@ class NadoTradingService(BaseTradingService):
                                     ioc_price_x18 = ((ioc_price_x18 + price_increment - 1) // price_increment) * price_increment
 
                                 final_limit_price = float(Decimal(ioc_price_x18) / Decimal(10**18))
-                                if final_limit_price > 0 and (float(Decimal(abs(amount_x18)) / Decimal(10**18)) * final_limit_price) < CLOB_MIN_NOTIONAL_USD:
+                                if final_limit_price > 0 and (float(Decimal(abs(amount_x18)) / Decimal(10**18)) * final_limit_price) < CLOB_MIN_NOTIONAL_USD and (not is_hybrid_sub100):
                                     size_inc_float = float(Decimal(size_increment) / Decimal(10**18))
                                     if size_inc_float > 0:
                                         cur_cntr = float(Decimal(abs(amount_x18)) / Decimal(10**18))
@@ -1934,7 +1986,7 @@ class NadoTradingService(BaseTradingService):
             price_increment_base = float(price_increment) / 1e18
             
             fill_notional_usd = abs(actual_filled_x18 / 1e18) * actual_entry_price
-            skip_native_triggers = (fill_notional_usd < 100.0) or bool(use_software_tpsl) or bool(software_sl_tp_only)
+            skip_native_triggers = bool(is_hybrid_sub100) or (fill_notional_usd < 100.0) or bool(use_software_tpsl) or bool(software_sl_tp_only)
 
             if skip_native_triggers:
                 logger.info(
@@ -2064,20 +2116,27 @@ class NadoTradingService(BaseTradingService):
                 "sl_protection_mode": prot_mode,
                 "use_software_tpsl": skip_native_triggers,
                 "software_sl_tp_only": skip_native_triggers,
+                "execution_mode": resolved_execution_mode,
+                "entry_type": resolved_entry_type,
+                "strategy_engine": resolved_engine,
+                "open_tail": is_open_tail,
+                "highest_4h_high": highest_4h_high if highest_4h_high is not None else kwargs.get("highest_4h_high"),
+                "lowest_4h_low": lowest_4h_low if lowest_4h_low is not None else kwargs.get("lowest_4h_low"),
+                "last_chandelier_bar_ts": int(last_chandelier_bar_ts or kwargs.get("last_chandelier_bar_ts") or 0),
+                "atr14_4h": float(atr14_4h) if atr14_4h is not None else float(kwargs.get("atr14_4h") or atr_value or 0.0),
                 "sl_digest": sl_digest,
                 "tp_digest": tp_digest,
                 "sl_type": sl_type,
                 "tp_type": tp_type if tp_price > 0 else None,
                 "native_sl_placed": has_native_sl,
                 "native_tp_placed": has_native_tp,
-                "native_triggers_placed": bool(has_native_sl and has_native_tp),
-                "three_stage_trailing": True,
-                "half_risk_activation_r": 0.75,
-                "be_activation_r": float(get_tuned_param("be_activation_r", 1.15)),
-                "tp1_r_mult": float(get_tuned_param("be_activation_r", 1.15))
+                "native_triggers_placed": bool(has_native_sl) if is_open_tail else bool(has_native_sl and has_native_tp),
+                "three_stage_trailing": False
             })
+            if m2_tier:
+                self.active_positions[symbol]["m2_tier"] = str(m2_tier)
             self.active_positions[symbol].update(validate_and_clamp_params(self.active_positions[symbol]))
-            if tp_price > 0:
+            if (not is_open_tail) and tp_price > 0 and bool(getattr(config, "ENABLE_PARTIAL_TP", False)):
                 try:
                     self.initialize_partial_tp_plan(symbol)
                 except Exception as plan_err:
@@ -2294,10 +2353,41 @@ class NadoTradingService(BaseTradingService):
         logger.info(f"[NadoTradingService] 🔄 Ledger reset. Initial balance re-anchored to ${self._initial_balance:.2f}. Win/Loss counters reset to 0W / 0L.")
 
     def reset_peak(self) -> float:
-        """Synchronizes peak_balance with current balance and saves state."""
-        summary = self.get_cached_portfolio_summary() or {}
-        equity = float(summary.get("current_balance") or getattr(self, "_initial_balance", 100.0) or 100.0)
+        """Synchronizes peak_balance with current balance and saves state (live & shadow)."""
+        summary = {}
+        if callable(getattr(self, "get_cached_portfolio_summary", None)):
+            summary = self.get_cached_portfolio_summary() or {}
+        elif isinstance(getattr(self, "_portfolio_summary_cache", None), dict):
+            summary = self._portfolio_summary_cache or {}
+
+        equity = float(summary.get("current_balance") or summary.get("total_usd") or 0.0)
+        if getattr(config, "SHADOW_MODE", False) and float(getattr(config, "SHADOW_VIRTUAL_EQUITY_USD", 0.0) or 0.0) > 0:
+            try:
+                shadow_state = self._get_shadow_equity_state()
+                sh_eq = float(shadow_state.get("current_equity") or 0.0)
+                if sh_eq > 0.0:
+                    equity = sh_eq
+            except Exception:
+                pass
+        if equity <= 0.0 and getattr(self, "is_connected", False) and getattr(self, "client", None):
+            try:
+                sub_addr = getattr(self, "wallet", None).get_address() if getattr(self, "wallet", None) else None
+                if sub_addr:
+                    sub_id = getattr(self, "default_subaccount_id", None) or sub_addr
+                    s_info = self.client.subaccount.get_engine_subaccount_summary(sub_id)
+                    if hasattr(s_info, "spot_balances"):
+                        for spot in s_info.spot_balances:
+                            if getattr(spot, "product_id", None) == 0:
+                                equity = float(spot.balance.amount) / 1e18
+                                break
+            except Exception:
+                pass
+        if equity <= 0.0:
+            equity = float(getattr(self, "_initial_balance", 100.0) or 100.0)
         self._peak_balance = equity
+        self._portfolio_summary_cache_time = 0
+        if hasattr(self, "_portfolio_summary_cache"):
+            self._portfolio_summary_cache = None
         self._save_state()
         logger.info(f"[NadoTradingService] 🔄 Peak balance reset to current balance: ${self._peak_balance:.2f}")
         return self._peak_balance
@@ -2572,6 +2662,15 @@ class NadoTradingService(BaseTradingService):
             "triggered_by": triggered_by,
             "open_time": float(pos_data.get("open_time", 0.0)),
             "strategy_mode": str(pos_data.get("strategy_mode", "UNKNOWN")).upper(),
+            "strategy_engine": str(pos_data.get("strategy_engine", "V1_CHOCH")).upper(),
+            "open_tail": bool(pos_data.get("open_tail", False) or str(pos_data.get("strategy_engine", "")).upper() == "M2_SQUEEZE"),
+            "execution_mode": str(
+                pos_data.get(
+                    "execution_mode",
+                    "HYBRID_SOFTWARE_SL" if str(pos_data.get("sl_protection_mode", "")).upper() == "SOFTWARE_ONLY" else "NATIVE_TPSL"
+                )
+            ).upper(),
+            "entry_type": str(pos_data.get("entry_type", "DIRECT_SCAN")).upper(),
             "macro_regime": str(pos_data.get("macro_regime", "UNKNOWN")).upper(),
             "entry_quality": float(pos_data.get("entry_quality", 0.0) or 0.0),
             "bb_pos_pct": float(pos_data.get("bb_pos_pct", 50.0) or 50.0),
@@ -2590,26 +2689,39 @@ class NadoTradingService(BaseTradingService):
                 journal = journal[-1000:]
             StateStore.save(journal_file, journal)
 
-            # INVARIANT 2: Record directional stopout in DirectionalQuarantine
-            try:
-                from core.directional_quarantine import directional_quarantine
-                directional_quarantine.record_stopout(
-                    direction=direction,
-                    timestamp=time.time(),
-                    realized_r=realized_r
-                )
-            except Exception as dq_err:
-                logger.debug(f"[NadoTradingService] Directional quarantine record error: {dq_err}")
+            is_m2_trade = str(pos_data.get("strategy_engine") or "").upper() == "M2_SQUEEZE"
+            if is_m2_trade:
+                try:
+                    import json as _json
+                    import os as _os
+                    jsonl_path = StateStore._normalize_path("data/memory/m2_trades.jsonl")
+                    _os.makedirs(_os.path.dirname(jsonl_path), exist_ok=True)
+                    with StateStore._get_lock("data/memory/m2_trades.jsonl"):
+                        with open(jsonl_path, "a", encoding="utf-8") as jf:
+                            jf.write(_json.dumps(trade_entry, ensure_ascii=False) + "\n")
+                except Exception as m2_jerr:
+                    logger.warning(f"[NadoTradingService] ⚠️ Failed writing m2_trades.jsonl: {m2_jerr}")
+            else:
+                # INVARIANT 2: Record directional stopout in DirectionalQuarantine
+                try:
+                    from core.directional_quarantine import directional_quarantine
+                    directional_quarantine.record_stopout(
+                        direction=direction,
+                        timestamp=time.time(),
+                        realized_r=realized_r
+                    )
+                except Exception as dq_err:
+                    logger.debug(f"[NadoTradingService] Directional quarantine record error: {dq_err}")
 
-            # Auto-Recalibration Hook (Contour 1 Walk-Forward Bayesian Calibration)
-            # Triggers periodic recalibration every 12 closed trades once minimum sample is met
-            min_bayesian_trades = int(getattr(config, "BAYESIAN_MIN_TRADES_FOR_RECALIBRATION", 500))
-            if len(journal) >= min_bayesian_trades and len(journal) % 12 == 0:
-                logger.info(
-                    f"[NadoTradingService] 🔄 Auto-recalibration cadence reached ({len(journal)} trades in journal). "
-                    f"Triggering Bayesian Optimizer walk-forward recalibration..."
-                )
-                self._trigger_bayesian_recalibration(len(journal))
+                # Auto-Recalibration Hook (Contour 1 Walk-Forward Bayesian Calibration)
+                # Triggers periodic recalibration every 12 closed trades once minimum sample is met
+                min_bayesian_trades = int(getattr(config, "BAYESIAN_MIN_TRADES_FOR_RECALIBRATION", 500))
+                if len(journal) >= min_bayesian_trades and len(journal) % 12 == 0:
+                    logger.info(
+                        f"[NadoTradingService] 🔄 Auto-recalibration cadence reached ({len(journal)} trades in journal). "
+                        f"Triggering Bayesian Optimizer walk-forward recalibration..."
+                    )
+                    self._trigger_bayesian_recalibration(len(journal))
         except Exception as e:
             logger.warning(f"[NadoTradingService] ⚠️ Could not save trade to journal: {e}")
 
@@ -2895,6 +3007,8 @@ class NadoTradingService(BaseTradingService):
                     "triggered_by": closure_tag,
                     "close_reason": triggered_by,
                     "strategy_mode": pos.get("strategy_mode", "UNKNOWN"),
+                    "execution_mode": pos.get("execution_mode", "NATIVE_TPSL"),
+                    "entry_type": pos.get("entry_type", "DIRECT_SCAN"),
                     "is_anti_bot": bool(pos.get("is_anti_bot", False) or pos.get("strategy_mode") == "MEAN_REVERSION"),
                     "entry_price": metrics["entry_price"],
                     "exit_price": metrics["exit_price"],
@@ -2920,15 +3034,10 @@ class NadoTradingService(BaseTradingService):
                     sl_price = float(pos.get("sl_price", 0.0))
                     tp_price = float(pos.get("tp_price", 0.0))
                     has_native_sl = bool(pos.get("sl_digest"))
+                    sl_prot_mode = str(pos.get("sl_protection_mode") or "").upper()
+                    is_software_only = (sl_prot_mode == "SOFTWARE_ONLY") or bool(pos.get("use_software_tpsl")) or bool(pos.get("software_sl_tp_only"))
 
-                    # Backup Software SL Buffer:
-                    # If position has an active native on-chain SL on Nado DEX, Software SL acts ONLY
-                    # as an emergency safety net (backup parachute) if on-chain trigger failed/lagged.
-                    # It triggers only with a 0.20% buffer beyond the native sl_price.
-                    # If NO native SL exists (e.g. unconfirmed order or notional < $100), Software SL
-                    # triggers at 0.10% buffer to protect against extreme orderbook wicks.
-                    # For virtual/shadow positions, buffer is 0.0% to evaluate exact price breaches.
-                    if is_virtual_pos:
+                    if is_virtual_pos or is_software_only:
                         sl_buffer_pct = 0.0
                     else:
                         sl_buffer_pct = 0.0020 if has_native_sl else 0.0010
@@ -2946,12 +3055,16 @@ class NadoTradingService(BaseTradingService):
                     if is_virtual_pos and current_price > 0:
                         pos["current_price"] = current_price
 
-                    hit_tp = (direction == "LONG" and tp_price > 0 and current_price >= tp_price) or \
-                             (direction == "SHORT" and tp_price > 0 and current_price <= tp_price)
+                    is_m2_open_tail = (str(pos.get("strategy_engine") or "").upper() == "M2_SQUEEZE" or bool(pos.get("open_tail")))
+                    if is_m2_open_tail:
+                        hit_tp = False
+                    else:
+                        hit_tp = (direction == "LONG" and tp_price > 0 and current_price >= tp_price) or \
+                                 (direction == "SHORT" and tp_price > 0 and current_price <= tp_price)
                              
-                    # v2.1 Patch: Immunity for MEAN_REVERSION / is_anti_bot
+                    # v2.1 Patch: Immunity for MEAN_REVERSION / is_anti_bot (never suppresses Tier B SOFTWARE_ONLY SL)
                     is_anti_bot_mr = bool(pos.get("strategy_mode") == "MEAN_REVERSION" or pos.get("is_anti_bot"))
-                    if is_anti_bot_mr:
+                    if (not is_m2_open_tail) and is_anti_bot_mr and not is_software_only:
                         if pos.get("protection_state") == "EXTREME_BLOWOUT_DEFENSE":
                             pos["protection_state"] = "NORMAL"
 
@@ -2976,7 +3089,9 @@ class NadoTradingService(BaseTradingService):
                         reason = ("BACKUP_SL" if has_native_sl else "SL") if hit_sl else "TP"
                         reason_tag = "STOP_LOSS" if hit_sl else "TAKE_PROFIT"
                         prot_state = str(pos.get("protection_state") or "").upper()
-                        if "TRAILING" in prot_state:
+                        if "LATE_BE" in prot_state:
+                            reason_tag = "LATE_BE"
+                        elif "TRAILING" in prot_state:
                             reason_tag = "TRAILING_STOP"
                         elif any(k in prot_state for k in ["TIME_STOP", "BREAK_EVEN", "BE"]):
                             reason_tag = "TIME_STOP_BE"
@@ -3645,16 +3760,29 @@ class NadoTradingService(BaseTradingService):
 
             return resolved_reports
 
-    async def emergency_protect_risk_breach(self, symbol: str, approved_risk: float = 0.0, actual_risk: float = 0.0) -> tuple:
+    async def emergency_protect_risk_breach(
+        self,
+        symbol: str,
+        approved_risk: float = 0.0,
+        actual_risk: float = 0.0,
+        reason: Optional[str] = None,
+        contracts: Optional[float] = None,
+    ) -> tuple:
         """
-        Emergency handler when post-fill actual risk violates the approved risk budget.
+        Emergency handler when post-fill actual risk violates the approved risk budget
+        or position protection is degraded.
         1. Marks local position state as RISK_BREACH to halt normal management.
         2. Closes position on exchange via force_close_position().
         3. Independently verifies via get_active_positions(bypass_cache=True) that the position is closed.
         4. If closed: cleans up local state, logs resolution, and returns (True, realized_pnl).
         5. If unconfirmed: marks state as RISK_BREACH_UNRESOLVED and alerts Sentinel.
         """
-        logger.warning(f"[NadoTradingService] 🚨 Executing emergency risk breach close for {symbol} (Approved: ${approved_risk:.2f}, Actual: ${actual_risk:.2f})")
+        extra_info = ""
+        if reason:
+            extra_info += f", Reason: {reason}"
+        if contracts is not None:
+            extra_info += f", Contracts: {contracts}"
+        logger.warning(f"[NadoTradingService] 🚨 Executing emergency risk breach close for {symbol} (Approved: ${approved_risk:.2f}, Actual: ${actual_risk:.2f}{extra_info})")
         
         canonical_sym = symbol.replace('/', '-').strip().upper()
         if '-' not in canonical_sym:
@@ -3959,13 +4087,27 @@ class NadoTradingService(BaseTradingService):
                 exit_tag = "TAKE_PROFIT"
             elif "TRAILING" in raw_up:
                 exit_tag = "TRAILING_STOP"
+            elif "LATE_BE" in raw_up:
+                exit_tag = "LATE_BE"
             elif any(k in raw_up for k in ["TIME_STOP", "BREAK_EVEN", "BREAKEVEN", "BE"]):
                 exit_tag = "TIME_STOP_BE"
             else:
                 exit_tag = str(raw_reason)
 
             logger.info(f"[NadoTradingService] 👻 [SHADOW MODE] Virtual close ({exit_tag}): {canonical_sym} at ${cur_price:.4f} (PnL: ${pnl:.2f})")
-            fee = cntr * cur_price * 0.0005
+            is_m2_trade = str(pos.get("strategy_engine") or "").upper() == "M2_SQUEEZE"
+            if is_m2_trade:
+                taker_fee_rate = float(getattr(config, "M2_TAKER_FEE_PER_SIDE", 0.00035) or 0.00035)
+                entry_fee = float(pos.get("entry_fee_usd") or (max(cntr * entry_px, 100.0) * taker_fee_rate))
+                exit_fee = max(cntr * cur_price, 100.0) * taker_fee_rate
+                fee = entry_fee + exit_fee
+                pos["entry_fee_usd"] = round(entry_fee, 4)
+                pos["exit_fee_usd"] = round(exit_fee, 4)
+                pos["total_fee_usd"] = round(fee, 4)
+            else:
+                entry_fee = float(pos.get("entry_fee_usd", 0.0) or 0.0)
+                exit_fee = cntr * cur_price * 0.0005
+                fee = exit_fee
             net_pnl = pnl - fee
             pos["close_reason"] = exit_tag
             pos["triggered_by"] = exit_tag
@@ -4011,6 +4153,8 @@ class NadoTradingService(BaseTradingService):
                 "close_reason": exit_tag,
                 "triggered_by": exit_tag,
                 "strategy_mode": pos.get("strategy_mode", "UNKNOWN"),
+                "execution_mode": pos.get("execution_mode", "HYBRID_SOFTWARE_SL" if str(pos.get("sl_protection_mode", "")).upper() == "SOFTWARE_ONLY" else "NATIVE_TPSL"),
+                "entry_type": pos.get("entry_type", "DIRECT_SCAN"),
                 "is_anti_bot": bool(pos.get("is_anti_bot", False) or pos.get("strategy_mode") == "MEAN_REVERSION"),
                 "accumulated_slices_pnl": accumulated_slices,
             }
@@ -5898,11 +6042,17 @@ class NadoTradingService(BaseTradingService):
                                 tracked["initial_tp"] = float(tracked["tp_price"])
                         if "position_id" not in tracked and saved_p.get("position_id"):
                             tracked["position_id"] = saved_p["position_id"]
+                        for m2_k in ("strategy_engine", "open_tail", "highest_4h_high", "lowest_4h_low", "last_chandelier_bar_ts", "atr14_4h", "m2_tier"):
+                            if m2_k not in tracked and m2_k in saved_p:
+                                tracked[m2_k] = saved_p[m2_k]
+                        is_tracked_open_tail = bool(tracked.get("open_tail") or str(tracked.get("strategy_engine") or "").upper() == "M2_SQUEEZE")
+                        if is_tracked_open_tail:
+                            tracked["unverified_triggers"] = (float(tracked.get("sl_price") or 0.0) == 0.0)
                         if "three_stage_trailing" not in tracked:
-                            tracked["three_stage_trailing"] = saved_p.get("three_stage_trailing", True)
-                        if "half_risk_activation_r" not in tracked:
+                            tracked["three_stage_trailing"] = saved_p.get("three_stage_trailing", not is_tracked_open_tail)
+                        if (not is_tracked_open_tail) and "half_risk_activation_r" not in tracked:
                             tracked["half_risk_activation_r"] = float(saved_p.get("half_risk_activation_r", 0.75))
-                        if "be_activation_r" not in tracked:
+                        if (not is_tracked_open_tail) and "be_activation_r" not in tracked:
                             tracked["be_activation_r"] = float(saved_p.get("be_activation_r", 1.15))
                         tracked.update(validate_and_clamp_params(tracked))
                         dir_str = str(tracked.get("direction", "LONG")).upper()
@@ -6079,7 +6229,7 @@ class NadoTradingService(BaseTradingService):
                             except Exception:
                                 pass
                             
-                        if tp_price == 0.0 or sl_price == 0.0:
+                        if sl_price == 0.0 or (not bool(saved_p.get("open_tail") or str(saved_p.get("strategy_engine") or "").upper() == "M2_SQUEEZE") and tp_price == 0.0):
                             logger.warning(f"[NadoTradingService] ⚠️ Triggers for {canonical_symbol} (TP: {tp_price}, SL: {sl_price}).")
                     else:
                         logger.info(f"[NadoTradingService] 🎯 Restored verified TP ({tp_price}) and SL ({sl_price}) for {canonical_symbol}.")
@@ -6123,7 +6273,8 @@ class NadoTradingService(BaseTradingService):
                     init_tp = tp_price
 
                 pos_amount = abs(float(pos.get("amount", 0.0)))
-                self.active_positions[canonical_symbol] = validate_and_clamp_params({
+                is_open_tail_saved = bool(saved_p.get("open_tail") or str(saved_p.get("strategy_engine") or "").upper() == "M2_SQUEEZE")
+                restored_payload = {
                     "position_id": saved_p.get("position_id") or f"{canonical_symbol}_{int(time.time()*1000)}",
                     "symbol": canonical_symbol,
                     "direction": direction,
@@ -6136,16 +6287,22 @@ class NadoTradingService(BaseTradingService):
                     "sl_price": sl_price,
                     "initial_sl": init_sl,
                     "initial_tp": init_tp,
-                    "three_stage_trailing": saved_p.get("three_stage_trailing", True),
-                    "half_risk_activation_r": float(saved_p.get("half_risk_activation_r", 0.75)),
-                    "be_activation_r": float(saved_p.get("be_activation_r", 1.15)),
-                    "tp1_r_mult": float(saved_p.get("tp1_r_mult", 1.15)),
-                    "strategy_mode": saved_p.get("strategy_mode", "TREND_FOLLOWING"),
-                    "is_anti_bot": bool(saved_p.get("is_anti_bot", False)),
+                    "three_stage_trailing": saved_p.get("three_stage_trailing", not is_open_tail_saved),
+                    "strategy_mode": saved_p.get("strategy_mode", "M2_SQUEEZE_TAIL" if is_open_tail_saved else "TREND_FOLLOWING"),
+                    "strategy_engine": saved_p.get("strategy_engine", "M2_SQUEEZE" if is_open_tail_saved else "V1_CHOCH"),
+                    "open_tail": is_open_tail_saved,
+                    "highest_4h_high": saved_p.get("highest_4h_high"),
+                    "lowest_4h_low": saved_p.get("lowest_4h_low"),
+                    "last_chandelier_bar_ts": int(saved_p.get("last_chandelier_bar_ts", 0) or 0),
+                    "atr14_4h": float(saved_p.get("atr14_4h", 0.0) or 0.0),
+                    "is_anti_bot": False if is_open_tail_saved else bool(saved_p.get("is_anti_bot", False)),
                     "leverage": pos.get("leverage", 1),
                     "highest_price": highest_price,
                     "lowest_price": lowest_price,
                     "protection_state": protection_state,
+                    "sl_protection_mode": saved_p.get("sl_protection_mode", "EXCHANGE_PROTECTED" if sl_digest else "SOFTWARE_ONLY"),
+                    "use_software_tpsl": bool(saved_p.get("use_software_tpsl", False)),
+                    "software_sl_tp_only": bool(saved_p.get("software_sl_tp_only", False)),
                     "atr_reference": atr_reference,
                     "atr_reconciliation_required": atr_reconciliation_required,
                     "product_id": product_id,
@@ -6157,8 +6314,15 @@ class NadoTradingService(BaseTradingService):
                     "entry_fee_usd": float(saved_p.get("entry_fee_usd") or (pos.get("size_usd", 0.0) * 0.0005)),
                     "planned_risk_usd": float(saved_p.get("planned_risk_usd") or 0.0),
                     "cohort": saved_p.get("cohort", "UNKNOWN"),
-                    "unverified_triggers": (tp_price == 0.0 or sl_price == 0.0)
-                })
+                    "unverified_triggers": (sl_price == 0.0) if is_open_tail_saved else (tp_price == 0.0 or sl_price == 0.0),
+                }
+                if not is_open_tail_saved:
+                    restored_payload["half_risk_activation_r"] = float(saved_p.get("half_risk_activation_r", 0.75))
+                    restored_payload["be_activation_r"] = float(saved_p.get("be_activation_r", 1.15))
+                    restored_payload["tp1_r_mult"] = float(saved_p.get("tp1_r_mult", 1.15))
+                if saved_p.get("m2_tier"):
+                    restored_payload["m2_tier"] = saved_p["m2_tier"]
+                self.active_positions[canonical_symbol] = validate_and_clamp_params(restored_payload)
                 if saved_p.get("partial_tp_plan"):
                     self.active_positions[canonical_symbol]["partial_tp_plan"] = saved_p["partial_tp_plan"]
                     self.active_positions[canonical_symbol]["accumulated_realized_pnl"] = float(saved_p.get("accumulated_realized_pnl", 0.0))
@@ -6415,10 +6579,20 @@ class NadoTradingService(BaseTradingService):
                 if product_id is not None:
                     pos["product_id"] = product_id
 
-            if not sl_digest:
+            is_sw_only_mode = (
+                str(pos.get("sl_protection_mode") or "").upper() == "SOFTWARE_ONLY"
+                or bool(pos.get("use_software_tpsl"))
+                or bool(pos.get("software_sl_tp_only"))
+            )
+            if (not sl_digest) or is_sw_only_mode:
                 pos["sl_price"] = new_sl_price
                 if new_protection_state:
-                    pos["protection_state"] = "SOFTWARE_BREAK_EVEN" if new_protection_state == "BREAK_EVEN" else new_protection_state
+                    if new_protection_state == "LATE_BE":
+                        pos["protection_state"] = "LATE_BE"
+                    elif new_protection_state == "BREAK_EVEN":
+                        pos["protection_state"] = "SOFTWARE_BREAK_EVEN"
+                    else:
+                        pos["protection_state"] = new_protection_state
                 else:
                     pos["protection_state"] = "SOFTWARE_PROTECTED"
                 pos["sl_protection_mode"] = "SOFTWARE_ONLY"
@@ -6473,6 +6647,7 @@ class NadoTradingService(BaseTradingService):
             max_trigger_retries = 3
             new_digest = None
             last_err = None
+            hit_2094 = False
             for attempt in range(max_trigger_retries):
                 try:
                     sl_res = await asyncio.to_thread(
@@ -6495,9 +6670,10 @@ class NadoTradingService(BaseTradingService):
                     last_err = e
                     err_msg = str(e)
                     if "2094" in err_msg or "too small" in err_msg:
+                        hit_2094 = True
                         logger.warning(
                             f"[NadoTradingService] ⚠️ Биржа отклонила новый SL для {symbol} из-за лимита объема "
-                            f"(${trigger_notional_usd:.2f} < лимита биржи: error 2094). Сохраняем старый биржевой SL."
+                            f"(${trigger_notional_usd:.2f} < лимита биржи: error 2094). Переключение в SOFTWARE_ONLY на ${new_sl_price:.4f}."
                         )
                         break
                     logger.warning(f"[NadoTradingService] ⚠️ On-chain SL placement attempt {attempt+1}/{max_trigger_retries} failed for {symbol}: {e}")
@@ -6608,9 +6784,27 @@ class NadoTradingService(BaseTradingService):
                 logger.info(f"[NadoTradingService] ✅ Stop Loss updated and verified on-chain for {symbol} -> {new_sl_price:.4f} (digest: {new_digest})")
                 return True
             else:
-                # NEW PLACEMENT FAILED!
-                # AUDIT FIX: DO NOT cancel the old SL trigger!
-                # Keep old sl_digest and old current_sl active on exchange!
+                if hit_2094:
+                    if sl_digest:
+                        try:
+                            await self._cancel_trigger_digests(product_id, [sl_digest], sender=sender)
+                        except Exception:
+                            pass
+                    pos["sl_digest"] = None
+                    pos["native_sl_placed"] = False
+                    pos["sl_price"] = new_sl_price
+                    pos["sl_protection_mode"] = "SOFTWARE_ONLY"
+                    pos["use_software_tpsl"] = True
+                    pos["software_sl_tp_only"] = True
+                    pos["protection_state"] = new_protection_state or "SOFTWARE_PROTECTED"
+                    pos["unverified_triggers"] = True
+                    self._save_positions()
+                    logger.info(
+                        f"[NadoTradingService] 🛡️ {symbol} transitioned to SOFTWARE_ONLY after error 2094: "
+                        f"software SL active at {new_sl_price:.4f} (state: {pos['protection_state']})."
+                    )
+                    return True
+                # NEW PLACEMENT FAILED (non-2094): DO NOT cancel the old SL trigger!
                 if sl_digest:
                     pos["sl_protection_mode"] = "EXCHANGE_PROTECTED"
                     pos["protection_state"] = "EXCHANGE_PROTECTED_OLD_SL"
@@ -6621,7 +6815,7 @@ class NadoTradingService(BaseTradingService):
                 else:
                     pos["sl_price"] = new_sl_price
                     pos["sl_protection_mode"] = "SOFTWARE_ONLY"
-                    pos["protection_state"] = "SOFTWARE_BREAK_EVEN" if new_protection_state == "BREAK_EVEN" else "SOFTWARE_PROTECTED"
+                    pos["protection_state"] = new_protection_state if new_protection_state == "LATE_BE" else ("SOFTWARE_BREAK_EVEN" if new_protection_state == "BREAK_EVEN" else "SOFTWARE_PROTECTED")
                     logger.warning(
                         f"[NadoTradingService] ⚠️ Failed to place on-chain SL for {symbol} at {new_sl_price:.4f} after {max_trigger_retries} attempts ({last_err}). "
                         f"Enforcing Software Stop Loss at {new_sl_price:.4f}."
@@ -7042,35 +7236,85 @@ class NadoTradingService(BaseTradingService):
 
     async def start_fast_price_monitor(self):
         """
-        Background task that updates highest/lowest prices for active positions.
-        Runs continuously in the background (every SENTINEL_FAST_POLL_SEC seconds).
+        Background task that updates highest/lowest prices and enforces Software SL/TP + LATE_BE.
+        Polls at 2s whenever any active position uses SOFTWARE_ONLY protection, otherwise 5s.
+        Uses concurrent asyncio.gather price fetching and keeps oracle cache fresh (<= 8s).
         """
         import time
         from core.config import config
-        poll_interval = getattr(config, "SENTINEL_FAST_POLL_SEC", 5)
-        logger.info(f"[NadoTradingService] ⚡ Fast Price Monitor started (interval: {poll_interval}s).")
+        base_poll_interval = float(getattr(config, "SENTINEL_FAST_POLL_SEC", 5) or 5.0)
+        logger.info(f"[NadoTradingService] ⚡ Fast Price Monitor started (base interval: {base_poll_interval}s, Tier B: 2.0s).")
         self.fast_monitor_running = True
         self.fast_monitor_last_heartbeat = time.time()
         
         while True:
             self.fast_monitor_last_heartbeat = time.time()
+            has_sw_only = any(
+                (
+                    str(p.get("sl_protection_mode") or "").upper() == "SOFTWARE_ONLY"
+                    or bool(p.get("use_software_tpsl"))
+                    or bool(p.get("software_sl_tp_only"))
+                )
+                for p in self.active_positions.values() if isinstance(p, dict)
+            ) if self.active_positions else False
+            loop_poll_interval = min(base_poll_interval, 2.0) if has_sw_only else base_poll_interval
+
             try:
                 if not self.is_connected or not self.active_positions:
-                    await asyncio.sleep(poll_interval)
+                    await asyncio.sleep(loop_poll_interval)
                     continue
 
-                for symbol, pos in list(self.active_positions.items()):
+                # Keep _market_cache oracle prices fresh (<= 8s) while positions are open
+                cache_age_pre = time.time() - float(getattr(self, "_market_cache_ts", 0.0) or 0.0)
+                if cache_age_pre > 8.0 and getattr(self.client, "market", None) and hasattr(self.client.market, "get_all_engine_markets"):
                     try:
-                        product_id = pos.get("product_id")
-                        if product_id is None:
-                            base_sym = symbol.split('-')[0].upper()
-                            product_id = self.product_map.get(base_sym) or self.product_map.get(f"{base_sym}-USD") or self.product_map.get(symbol)
-                            if product_id is not None:
-                                pos["product_id"] = product_id
-                        if product_id is None:
-                            continue
-                            
-                        price_data = await asyncio.to_thread(self.client.market.get_latest_market_price, product_id)
+                        markets_data = await asyncio.wait_for(
+                            asyncio.to_thread(self.client.market.get_all_engine_markets),
+                            timeout=3.0
+                        )
+                        perp_list = getattr(markets_data, "perp_products", None) or []
+                        if isinstance(perp_list, (list, tuple)) and perp_list:
+                            if not getattr(self, "_market_cache", None):
+                                self._market_cache = {}
+                            for m in perp_list:
+                                self._market_cache[m.product_id] = m
+                            self._market_cache_ts = time.time()
+                    except Exception as mc_err:
+                        logger.debug(f"[FastPriceMonitor] Oracle cache refresh failed: {mc_err}")
+
+                fetch_targets = []
+                for symbol, pos in list(self.active_positions.items()):
+                    if not isinstance(pos, dict):
+                        continue
+                    product_id = pos.get("product_id")
+                    if product_id is None:
+                        base_sym = symbol.split('-')[0].upper()
+                        product_id = self.product_map.get(base_sym) or self.product_map.get(f"{base_sym}-USD") or self.product_map.get(symbol)
+                        if product_id is not None:
+                            pos["product_id"] = product_id
+                    if product_id is not None:
+                        fetch_targets.append((symbol, pos, product_id))
+
+                async def _fetch_price_safe(sym_k: str, pid_v: Any):
+                    try:
+                        pdata = await asyncio.wait_for(
+                            asyncio.to_thread(self.client.market.get_latest_market_price, pid_v),
+                            timeout=3.0
+                        )
+                        return sym_k, pdata
+                    except Exception as px_err:
+                        logger.debug(f"[FastPriceMonitor] Price fetch error/timeout on {sym_k}: {px_err}")
+                        return sym_k, None
+
+                fetched_pairs = await asyncio.gather(
+                    *[_fetch_price_for_item for _fetch_price_for_item in [_fetch_price_safe(s, pid) for s, _, pid in fetch_targets]],
+                    return_exceptions=False
+                ) if fetch_targets else []
+                price_map = dict(fetched_pairs)
+
+                for symbol, pos, product_id in fetch_targets:
+                    try:
+                        price_data = price_map.get(symbol)
                         current_price = 0.0
                         if price_data:
                             if hasattr(price_data, 'price_x18'):
@@ -7118,69 +7362,58 @@ class NadoTradingService(BaseTradingService):
                                 if cur_mfe_r > float(pos.get("max_favorable_excursion_r", 0.0) or 0.0):
                                     pos["max_favorable_excursion_r"] = cur_mfe_r
 
-                                # Three-Stage Profit Protection (Stage 1 @ 0.75R, Stage 2 @ 1.15R)
-                                half_risk_r = float(pos.get("half_risk_activation_r") or 0.75)
-                                be_trigger_r = float(pos.get("be_activation_r") or 1.15)
+                                # Optional Flag-Gated Late Break-Even (Half-Risk 0.75R & Early BE 1.15R removed)
+                                is_m2_open_tail = (str(pos.get("strategy_engine") or "").upper() == "M2_SQUEEZE" or bool(pos.get("open_tail")))
+                                enable_late_be = (not is_m2_open_tail) and bool(getattr(config, "ENABLE_LATE_BE", True))
+                                late_be_mfe_r = float(getattr(config, "LATE_BE_MFE_R", 1.5) or 1.5)
+                                late_be_lock_r = float(getattr(config, "LATE_BE_LOCK_R", 0.15) or 0.15)
                                 prot_st = str(pos.get("protection_state") or "").upper()
-                                has_pending_tp1 = bool(pos.get("has_pending_tp1") or (isinstance(pos.get("partial_tp_plan"), list) and any(not t.get("filled") for t in pos["partial_tp_plan"] if t.get("tier") == 1)))
 
                                 if not hasattr(self, "_sl_update_in_flight"):
                                     self._sl_update_in_flight = set()
 
-                                if symbol not in self._sl_update_in_flight:
-                                    if (
-                                        cur_mfe_r >= be_trigger_r
-                                        and not pos.get("be_moved")
-                                        and not pos.get("is_closing")
-                                        and not has_pending_tp1
-                                        and prot_st not in ("BREAK_EVEN", "SOFTWARE_BREAK_EVEN", "TRAILING")
-                                    ):
-                                        async def _do_be_update(s=symbol):
+                                if (
+                                    enable_late_be
+                                    and planned_r_dist > 0
+                                    and symbol not in self._sl_update_in_flight
+                                    and cur_mfe_r >= late_be_mfe_r
+                                    and not pos.get("late_be_moved")
+                                    and not pos.get("be_moved")
+                                    and not pos.get("is_closing")
+                                    and prot_st not in ("LATE_BE", "BREAK_EVEN", "SOFTWARE_BREAK_EVEN", "TRAILING")
+                                ):
+                                    new_sl_target = (
+                                        (entry + (late_be_lock_r * planned_r_dist))
+                                        if pos_dir == "LONG"
+                                        else (entry - (late_be_lock_r * planned_r_dist))
+                                    )
+                                    cur_sl_val = float(pos.get("sl_price", 0.0) or 0.0)
+                                    is_tighter = (cur_sl_val <= 0) or (
+                                        (new_sl_target > cur_sl_val) if pos_dir == "LONG" else (new_sl_target < cur_sl_val)
+                                    )
+                                    valid_side = (new_sl_target < current_price) if pos_dir == "LONG" else (new_sl_target > current_price)
+                                    if is_tighter and valid_side:
+                                        async def _do_late_be_update(s=symbol, target=new_sl_target):
                                             self._sl_update_in_flight.add(s)
                                             try:
-                                                ok = await self.update_stop_loss_to_be(s)
+                                                ok = await self.update_stop_loss(s, target, new_protection_state="LATE_BE")
                                                 p = self.active_positions.get(s) or self.active_positions.get(s.split('-')[0].upper())
                                                 if ok and p:
-                                                    p["be_moved"] = True
-                                                    p["protection_state"] = "BREAK_EVEN"
+                                                    p["late_be_moved"] = True
+                                                    p["protection_state"] = "LATE_BE"
                                                     self._save_positions()
-                                            except Exception as be_err:
-                                                logger.error(f"[NadoTradingService] ❌ Exception moving SL to BE for {s}: {be_err}")
+                                            except Exception as lbe_err:
+                                                logger.error(f"[NadoTradingService] ❌ Exception moving SL to LATE_BE for {s}: {lbe_err}")
                                             finally:
                                                 self._sl_update_in_flight.discard(s)
-                                        asyncio.create_task(_do_be_update())
-                                    elif (
-                                        cur_mfe_r >= half_risk_r
-                                        and cur_mfe_r < be_trigger_r
-                                        and not pos.get("half_risk_moved")
-                                        and not pos.get("be_moved")
-                                        and not pos.get("is_closing")
-                                        and prot_st not in ("HALF_RISK_LOCK", "BREAK_EVEN", "SOFTWARE_BREAK_EVEN", "TRAILING")
-                                    ):
-                                        async def _do_hr_update(s=symbol):
-                                            self._sl_update_in_flight.add(s)
-                                            try:
-                                                ok = await self.update_stop_loss_half_risk(s)
-                                                p = self.active_positions.get(s) or self.active_positions.get(s.split('-')[0].upper())
-                                                if ok and p:
-                                                    p["half_risk_moved"] = True
-                                                    p["protection_state"] = "HALF_RISK_LOCK"
-                                                    self._save_positions()
-                                            except Exception as hr_err:
-                                                logger.error(f"[NadoTradingService] ❌ Exception moving SL to Half Risk for {s}: {hr_err}")
-                                            finally:
-                                                self._sl_update_in_flight.discard(s)
-                                        asyncio.create_task(_do_hr_update())
+                                        asyncio.create_task(_do_late_be_update())
 
-                            # Software SL/TP Trigger Check (ALWAYS ACTIVE as a safety net)
-                            # We check this regardless of sl_digest to cover exchange failures, dropped orders, or replacement windows
+                            # Software SL/TP Trigger Check (ALWAYS ACTIVE)
                             direction = pos.get("direction", "LONG").upper()
                             sl_price = float(pos.get("sl_price", 0.0))
                             tp_price = float(pos.get("tp_price", 0.0))
                             
-                            # Price Asymmetry: SL evaluates against Oracle/Mark price to eliminate false stop-outs
-                            # from temporary orderbook liquidation wicks, while TP evaluates against Last/Book price
-                            # to capitalize on book wick liquidity spikes!
+                            # Price Asymmetry: SL evaluates against Oracle/Mark price; TP evaluates against Last/Book price
                             cache_age = time.time() - getattr(self, "_market_cache_ts", 0.0)
                             oracle_price = current_price
                             if cache_age <= 15.0 and getattr(self, "_market_cache", None) and product_id in self._market_cache:
@@ -7197,7 +7430,9 @@ class NadoTradingService(BaseTradingService):
                             sl_eval_price = oracle_price if oracle_price > 0 else current_price
                             is_virtual_pos = bool(pos.get("is_virtual") or pos.get("is_shadow"))
                             has_native_sl = bool(pos.get("sl_digest"))
-                            if is_virtual_pos:
+                            sl_prot_mode = str(pos.get("sl_protection_mode") or "").upper()
+                            is_software_only = (sl_prot_mode == "SOFTWARE_ONLY") or bool(pos.get("use_software_tpsl")) or bool(pos.get("software_sl_tp_only"))
+                            if is_virtual_pos or is_software_only:
                                 sl_buffer_pct = 0.0
                             else:
                                 sl_buffer_pct = 0.0020 if has_native_sl else 0.0010
@@ -7211,8 +7446,11 @@ class NadoTradingService(BaseTradingService):
                             else:
                                 hit_sl = False
                             
-                            # If position has a multi-tier partial TP plan, evaluate partial TP ladder!
-                            if pos.get("partial_tp_plan") and not hit_sl:
+                            # Partial TP disabled by default (100% size runs to final tp_price)
+                            is_m2_open_tail_exit = (str(pos.get("strategy_engine") or "").upper() == "M2_SQUEEZE" or bool(pos.get("open_tail")))
+                            if is_m2_open_tail_exit:
+                                hit_tp = False
+                            elif bool(getattr(config, "ENABLE_PARTIAL_TP", False)) and pos.get("partial_tp_plan") and not hit_sl:
                                 asyncio.create_task(self.check_and_execute_partial_tp_tier(symbol, current_price))
                                 hit_tp = False
                             else:
@@ -7236,9 +7474,9 @@ class NadoTradingService(BaseTradingService):
                                 except Exception:
                                     pass
                                      
-                            # v2.1 Patch: Immunity for MEAN_REVERSION / is_anti_bot
+                            # v2.1 Patch: Immunity for MEAN_REVERSION / is_anti_bot (never bypasses Tier B SOFTWARE_ONLY SL)
                             is_anti_bot_mr = bool(pos.get("strategy_mode") == "MEAN_REVERSION" or pos.get("is_anti_bot"))
-                            if is_anti_bot_mr:
+                            if (not is_m2_open_tail_exit) and is_anti_bot_mr and not is_software_only:
                                 if pos.get("protection_state") == "EXTREME_BLOWOUT_DEFENSE":
                                     pos["protection_state"] = "NORMAL"
 
@@ -7267,7 +7505,9 @@ class NadoTradingService(BaseTradingService):
                                 async def _close_and_notify_fast(sym=symbol, t_name=trigger_name, p_dict=dict(pos), cur_p=current_price):
                                     reason_tag = "STOP_LOSS" if "STOP" in t_name.upper() else "TAKE_PROFIT"
                                     prot_state = str(p_dict.get("protection_state") or "").upper()
-                                    if "TRAILING" in prot_state:
+                                    if "LATE_BE" in prot_state:
+                                        reason_tag = "LATE_BE"
+                                    elif "TRAILING" in prot_state:
                                         reason_tag = "TRAILING_STOP"
                                     elif any(k in prot_state for k in ["TIME_STOP", "BREAK_EVEN", "BE"]):
                                         reason_tag = "TIME_STOP_BE"
@@ -7327,6 +7567,8 @@ class NadoTradingService(BaseTradingService):
                                                 "fee": est_fee,
                                                 "realized_r": r_mult,
                                                 "planned_risk_usd": p_risk,
+                                                "execution_mode": p_dict.get("execution_mode", "NATIVE_TPSL"),
+                                                "entry_type": p_dict.get("entry_type", "DIRECT_SCAN"),
                                                 "pnl_source": "ESTIMATED",
                                                 "close_reason": p_dict.get("close_reason", t_name),
                                                 "triggered_by": p_dict.get("close_reason", t_name)
@@ -7357,7 +7599,7 @@ class NadoTradingService(BaseTradingService):
             except Exception as e:
                 logger.error(f"[NadoTradingService] ⚠️ Fast Price Monitor error: {e}")
             
-            await asyncio.sleep(poll_interval)
+            await asyncio.sleep(loop_poll_interval)
 
     async def dispatch_copy_trade_open(
         self,

@@ -109,6 +109,13 @@ async def main():
                 print(f"🚨 [P0.3 Startup Sync] КРИТИЧЕСКАЯ ОШИБКА: {e}")
                 print("🛑 СТАРТОВАЯ СИНХРОНИЗАЦИЯ ПРОВАЛЕНА. ТОРГОВЛЯ ЗАБЛОКИРОВАНА. Повторная попытка через 60 секунд...")
                 await asyncio.sleep(60)
+
+    # Explicit manual HWM reset hook upon manual restart (for DD >= 25% catastrophic recovery)
+    reset_hwm_flag = ("--reset-hwm" in sys.argv) or (str(os.environ.get("RESET_HWM_ON_START", "")).strip().lower() in ("1", "true", "yes"))
+    if reset_hwm_flag and hasattr(trading_service, "reset_peak"):
+        new_hwm = trading_service.reset_peak()
+        print(f"🔄 [HWM Reset] Explicit High-Water Mark reset on startup -> ${new_hwm:.2f}")
+        logger.info(f"[System] Explicit HWM reset applied on manual restart -> peak_balance=${new_hwm:.2f}")
     
     universe_agent = UniverseAgent(logger, cheap_llm_client)
     scanner_agent = ScannerAgent(logger, None)
@@ -263,14 +270,15 @@ async def main():
             
             asyncio.create_task(sentinel_loop())
             asyncio.create_task(fast_radar_loop())
-            asyncio.create_task(bot_listener.start_listening())
+            if bool(getattr(config, "ENABLE_TELEGRAM_LISTENER", True)):
+                asyncio.create_task(bot_listener.start_listening())
 
-            # Send greeting and activate keyboard in Telegram on startup
-            try:
-                ctrl_text, ctrl_markup = bot_listener._get_control_panel_payload()
-                asyncio.create_task(bot_listener._send_reply(ctrl_text, reply_markup=ctrl_markup))
-            except Exception as e:
-                print(f"⚠️ Не удалось отправить приветственное меню: {e}")
+                # Send greeting and activate keyboard in Telegram on startup
+                try:
+                    ctrl_text, ctrl_markup = bot_listener._get_control_panel_payload()
+                    asyncio.create_task(bot_listener._send_reply(ctrl_text, reply_markup=ctrl_markup))
+                except Exception as e:
+                    print(f"⚠️ Не удалось отправить приветственное меню: {e}")
 
             if "--drain-and-stop" in sys.argv or "--close-only" in sys.argv:
                 print("\n🛡️ [DRAIN & STOP MODE] Режим только сопровождения активен.")

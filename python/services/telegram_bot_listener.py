@@ -3288,6 +3288,10 @@ class TelegramBotListener:
             print(f"⚠️ [TelegramListener] Ошибка синхронизации setMyShortDescription: {e}")
 
     async def start_listening(self):
+        from core.config import config as _cfg
+        if not bool(getattr(_cfg, "ENABLE_TELEGRAM_LISTENER", True)):
+            print("🔇 [TelegramListener] ENABLE_TELEGRAM_LISTENER=false -> polling отключен (preventing HTTP 409 conflict).")
+            return
         from services.telegram_service import TelegramService
         if not TelegramService._is_valid_credential(self.bot_token) or not TelegramService._is_valid_credential(self.chat_id):
             print("❌ [TelegramListener] НЕ ЗАПУЩЕН: TELEGRAM_BOT_TOKEN или TELEGRAM_CHAT_ID не настроены в .env!")

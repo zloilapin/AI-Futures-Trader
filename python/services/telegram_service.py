@@ -36,6 +36,22 @@ class TelegramService:
         return bool(clean and "your_" not in clean and "placeholder" not in clean)
 
     @classmethod
+    def _apply_alert_prefix(cls, text: str) -> str:
+        if not text:
+            return text
+        prefix = os.getenv("TELEGRAM_ALERT_PREFIX")
+        if prefix is None:
+            try:
+                from core.config import config
+                prefix = str(getattr(config, "TELEGRAM_ALERT_PREFIX", "") or "")
+            except Exception:
+                prefix = ""
+        prefix = str(prefix or "").strip()
+        if prefix and not text.lstrip().startswith(prefix):
+            return f"{prefix} {text}"
+        return text
+
+    @classmethod
     def _safe_truncate(cls, text: str) -> str:
         if not text:
             return ""
@@ -54,7 +70,7 @@ class TelegramService:
             print("⚠️ [TelegramService] Токен или ID чата не настроены! Сообщение выведено только в консоль.")
             return False
 
-        safe_text = self._safe_truncate(text)
+        safe_text = self._safe_truncate(self._apply_alert_prefix(text))
         payload = {
             "chat_id": target_chat_id,
             "text": safe_text,
@@ -144,7 +160,7 @@ class TelegramService:
             print("ℹ️ [TelegramService] PUBLIC_CHANNEL_ID не настроен. Пропуск трансляции.")
             return False
 
-        safe_text = self._safe_truncate(text)
+        safe_text = self._safe_truncate(self._apply_alert_prefix(text))
         payload = {
             "chat_id": self.public_channel_id,
             "text": safe_text,

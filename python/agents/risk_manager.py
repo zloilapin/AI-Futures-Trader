@@ -311,7 +311,7 @@ class RiskManager(BaseAgent):
         if not isinstance(pos, dict):
             return False
         state = str(pos.get("protection_state") or pos.get("state") or "").upper()
-        if "PENDING" not in state and any(k in state for k in ("BREAK_EVEN", "TRAILING", "TIME_STOP_BE", "PROFIT_LOCK")):
+        if "PENDING" not in state and any(k in state for k in ("BREAK_EVEN", "LATE_BE", "TRAILING", "TIME_STOP_BE", "PROFIT_LOCK")):
             return True
         plan = pos.get("partial_tp_plan")
         if isinstance(plan, dict) and plan.get("be_activated"):
@@ -456,24 +456,14 @@ class RiskManager(BaseAgent):
         peak_balance: float = 0.0
     ) -> tuple[float, str]:
         """
-        Two-Factor Drawdown Recovery & Sizing Multiplier:
+        Soft Stepped Drawdown Scaling & Streak Protection (Anti-Deadlock):
         1. Equity Drawdown from High Water Mark (or daily_drawdown_pct):
-           - < 2.0%: 1.00x (routine noise / 1-2 standard stops)
-           - < 4.0%: 0.85x (mild drawdown)
-           - < 6.0%: 0.70x (moderate drawdown)
-           - < 10.0%: 0.45x (elevated drawdown)
-           - >= 10.0%: 0.25x (critical drawdown -> PENALTY_SUPPRESSION)
+           - < 8.0%: 1.00x (base risk ~1.5%)
+           - 8.0% <= DD < 15.0%: 0.6667x (soft step-down to ~1.0%)
+           - 15.0% <= DD < 25.0%: 0.50x (hard floor 0.75% strictly above min_viable_risk)
+           - >= 25.0%: 0.00x (catastrophic emergency halt)
         2. Consecutive Loss Streak State Machine:
-           - 0 losses: 1.00x
-           - 1 loss: 0.90x (routine single stop: -10% from base risk)
-           - 2 losses: 0.50x (drawdown protection, prevents double margin penalty)
-           - 3 losses: 0.40x (red alert: allows top setups with Signal>=1.0, suppresses degraded)
-           - 4 losses: 0.35x (deep drawdown: allows only Signal>=1.0)
-           - >= 5 losses: 0.25x (hard stop-loss circuit breaker -> PENALTY_SUPPRESSION)
-        3. Recovery Transitions:
-           - Probation loss after recovery win following 3-loss streak: 0.60x (not 0.25x deadlock)
-           - Probation win after 3-loss streak: 0.75x
-        Effective multiplier is min(dd_from_equity, dd_from_streak).
+           - Smooth recovery transitions preserving active edge at < 8% DD.
         """
         if peak_balance > 0 and current_balance > 0 and current_balance < peak_balance:
             dd_pct = ((peak_balance - current_balance) / peak_balance) * 100.0
@@ -481,22 +471,19 @@ class RiskManager(BaseAgent):
             dd_val = float(daily_drawdown_pct or 0.0)
             dd_pct = dd_val if dd_val > 1.0 else max(0.0, dd_val * 100.0)
 
-        # 1. Equity Drawdown factor
-        if dd_pct < 2.0:
+        # 1. Soft Stepped Equity Drawdown factor
+        if dd_pct < 8.0:
             dd_from_equity = 1.00
-            equity_msg = f"EQUITY_NORMAL: Drawdown {dd_pct:.2f}% (<2.0%)."
-        elif dd_pct < 4.0:
-            dd_from_equity = 0.85
-            equity_msg = f"EQUITY_MILD: Drawdown {dd_pct:.2f}% (2.0-4.0%)."
-        elif dd_pct < 6.0:
-            dd_from_equity = 0.70
-            equity_msg = f"EQUITY_MODERATE: Drawdown {dd_pct:.2f}% (4.0-6.0%)."
-        elif dd_pct < 10.0:
-            dd_from_equity = 0.45
-            equity_msg = f"EQUITY_ELEVATED: Drawdown {dd_pct:.2f}% (6.0-10.0%)."
+            equity_msg = f"EQUITY_NORMAL: Drawdown {dd_pct:.2f}% (<8.0%)."
+        elif dd_pct < 15.0:
+            dd_from_equity = 0.010 / 0.015  # 1.00% on 1.50% base
+            equity_msg = f"EQUITY_STEP_8_15: Drawdown {dd_pct:.2f}% (8.0-15.0% -> ~1.0% risk)."
+        elif dd_pct < 25.0:
+            dd_from_equity = 0.50  # 0.75% on 1.50% base (hard floor enforced downstream)
+            equity_msg = f"EQUITY_FLOOR_15_25: Drawdown {dd_pct:.2f}% (15.0-25.0% -> 0.75% floor)."
         else:
-            dd_from_equity = 0.25
-            equity_msg = f"EQUITY_CRITICAL: Drawdown {dd_pct:.2f}% (>=10.0%)."
+            dd_from_equity = 0.00
+            equity_msg = f"CATASTROPHIC_DD_HALT: Drawdown {dd_pct:.2f}% (>=25.0% hard stop)."
 
         # 2. Consecutive Losses factor
         if not streak:
@@ -566,8 +553,7 @@ class RiskManager(BaseAgent):
     def is_pre_debate_viable(self, portfolio_data: Dict[str, Any], profile_name: str = "BALANCED") -> tuple[bool, str]:
         """
         Pre-Debate Risk Viability Check:
-        Quickly evaluates if a trade is mathematically capable of passing the Risk Manager
-        under current portfolio health (drawdown, streak, kelly) BEFORE calling expensive LLM debates.
+        Enforces catastrophic 25.0% DD emergency halt while preventing -12% HWM freezes.
         Returns: (is_viable, reason)
         """
         import time
@@ -587,40 +573,16 @@ class RiskManager(BaseAgent):
         peak_balance = float(portfolio_data.get("peak_balance") or portfolio_data.get("initial_balance") or total_balance)
         raw_daily_dd = float(portfolio_data.get("daily_drawdown_pct") or 0.0)
         daily_drawdown_pct = raw_daily_dd / 100.0 if raw_daily_dd > 1.0 else raw_daily_dd
-        recent_streak = portfolio_data.get("recent_streak", [])
 
         effective_account_dd = max(
             daily_drawdown_pct * 100.0,
             ((peak_balance - total_balance) / peak_balance * 100.0) if peak_balance > total_balance > 0 else 0.0
         )
 
-        dd_mult, _ = self._calculate_drawdown_multiplier(
-            recent_streak, daily_drawdown_pct, current_balance=total_balance, peak_balance=peak_balance
-        )
-
-        total_trades = int(portfolio_data.get("total_trades", 0))
-        raw_win_rate = float(portfolio_data.get("win_rate_pct", 50.0))
-        win_rate = raw_win_rate / 100.0 if raw_win_rate > 1.0 else raw_win_rate
-        hist_payoff = float(portfolio_data.get("historical_payoff_ratio", 0.0) or portfolio_data.get("payoff_ratio", 1.5) or 1.0)
-        kelly_floor = float(portfolio_data.get("min_kelly_mult", 0.50) or 0.50)
-        raw_kelly = self._calculate_kelly_multiplier(win_rate, hist_payoff, total_trades) if total_trades >= 15 else 1.0
-        kelly_mult = max(kelly_floor, raw_kelly)
-
-        portfolio_mult = dd_mult * kelly_mult
-
-        profile_rules = self._get_profile_rules(profile_name)
-        base_risk = profile_rules.get("base_risk", 0.015)
-        min_viable_risk = base_risk * 0.25
-
-        # With realistic market friction (spread and taker fee), projected market mult is <= 0.90
-        projected_market_mult = 0.90
-        max_projected_risk = base_risk * 1.0 * projected_market_mult * portfolio_mult
-
-        if max_projected_risk < min_viable_risk and effective_account_dd >= 12.0:
+        if effective_account_dd >= 25.0:
             return False, (
-                f"Portfolio drawdown ({effective_account_dd:.2f}% >= 12.0%) and streak/kelly multiplier ({portfolio_mult:.2f}x) "
-                f"mathematically suppress dynamic risk ({max_projected_risk*100:.3f}%) below min viable risk ({min_viable_risk*100:.3f}%). "
-                f"High-Conviction Floor inactive."
+                f"CATASTROPHIC_DD_HALT: Account drawdown ({effective_account_dd:.2f}% >= 25.0% emergency limit, "
+                f"Equity=${total_balance:.2f}, HWM=${peak_balance:.2f}). Manual restart and HWM reset (/reset_peak) required."
             )
 
         return True, "Viable"
@@ -1007,6 +969,17 @@ class RiskManager(BaseAgent):
             msg = f"Daily drawdown limit reached ({daily_drawdown_pct*100:.2f}% >= {max_daily_dd*100:.2f}% limit). Trading halted to protect capital."
             self.logger.warning(f"[{self.name}] 🚨 MAX_DAILY_DRAWDOWN VETO: {msg}")
             return self._build_veto_result("MAX_DAILY_DRAWDOWN", msg, trade_action)
+
+        peak_bal_early = float(portfolio_data.get("peak_balance") or portfolio_data.get("initial_balance") or 0.0)
+        hwm_dd_pct_early = ((peak_bal_early - total_balance) / peak_bal_early * 100.0) if (peak_bal_early > total_balance > 0) else 0.0
+        catastrophic_dd_early = max(daily_drawdown_pct * 100.0, hwm_dd_pct_early)
+        if catastrophic_dd_early >= 25.0:
+            msg = (
+                f"CATASTROPHIC_DD_HALT: Account drawdown {catastrophic_dd_early:.2f}% >= 25.0% emergency limit "
+                f"(Equity=${total_balance:.2f}, HWM=${peak_bal_early:.2f}). Manual restart and /reset_peak required."
+            )
+            self.logger.critical(f"[{self.name}] 🚨 CATASTROPHIC_DD_HALT VETO: {msg}")
+            return self._build_veto_result("CATASTROPHIC_DD_HALT", msg, "HOLD")
 
         # Gate 2.0: Unresolved Risk Breach Incident Veto & Open Position Normalization
         active_positions = portfolio_data.get("active_positions", {})
@@ -1471,6 +1444,12 @@ class RiskManager(BaseAgent):
             target_rr = max(1.8, (tp_mult / sl_mult) if sl_mult > 0 else 1.8)
             tp_dist_base = max(atr_14 * tp_mult, sl_dist_base * target_rr, current_price * config.MIN_TP_PCT)
 
+        # Uniform Geometry Scaling (preserves R:R and dollar 1R budget downstream)
+        geom_scale = float(getattr(config, "GEOMETRY_SCALE", 1.0) or 1.0)
+        if geom_scale > 0 and abs(geom_scale - 1.0) > 1e-9:
+            sl_dist_base *= geom_scale
+            tp_dist_base *= geom_scale
+
         if decision == "LONG":
             sl_price = current_price - sl_dist_base
             tp_price = current_price + tp_dist_base
@@ -1478,8 +1457,8 @@ class RiskManager(BaseAgent):
             sl_price = current_price + sl_dist_base
             tp_price = current_price - tp_dist_base
 
-        # Profit Booster #1: Structural Take-Profit in front of 48h Macro Box Boundaries
-        if strategy_mode == "TREND_FOLLOWING":
+        # Profit Booster #1: Structural Take-Profit in front of 48h Macro Box Boundaries (disabled by default)
+        if bool(getattr(config, "ENABLE_BOOSTER1_TP_CAP", False)) and strategy_mode == "TREND_FOLLOWING":
             indicators_map = market_data.get("indicators") or {}
             low_48h = float(indicators_map.get("low_48h") or 0.0)
             high_48h = float(indicators_map.get("high_48h") or 0.0)
@@ -1668,41 +1647,15 @@ class RiskManager(BaseAgent):
             )
             trade_action = "REDUCE_SIZE"
 
-        # 2. Anti-Death-Spiral Bayesian Expectancy Gate:
-        # On small/immature trade sample (< 10 trades), NEVER apply hard VETO on allowed trend strategies.
-        # Until at least 10 real trades are recorded, smooth multiplier within [0.85, 1.15].
+        # 2. Bayesian Expectancy Telemetry (Veto disabled & sizing locked to 1.0x)
         bucket_stats = (streak_by_tag or {}).get(f"{regime_tag}:{strat_tag}", {})
         bucket_losses = float(bucket_stats.get("losses", 0.0) or 0.0)
         bucket_total = int(bucket_stats.get("total", 0) or 0)
-
-        if strat_tag in ["TREND_FOLLOWING", "RELATIVE_MOMENTUM"]:
-            if bucket_total < 10:
-                bayes_mult = max(0.85, min(1.15, bayes_mult))
-                self.logger.info(
-                    f"[{self.name}] 🛡️ Bayesian Warm-Up Protection ({regime_tag}:{strat_tag}, {bucket_total}/10 trades): "
-                    f"Clamping bayes_mult={bayes_mult:.2f} in [0.85, 1.15] without hard veto."
-                )
-            elif bayes_prob < 0.40:
-                self.logger.warning(
-                    f"[{self.name}] ❌ BAYESIAN NEGATIVE EDGE VETO: {bayes_info} has posterior win prob {bayes_prob:.1%} < 40.0% "
-                    f"on mature sample of {bucket_total} trades. Rejecting trade candidate."
-                )
-                return self._build_veto_result(
-                    "NEGATIVE_BAYESIAN_EXPECTANCY",
-                    f"Bayesian win probability ({bayes_prob:.1%}) < 40.0% for bucket {regime_tag}:{strat_tag} ({bucket_total} trades)",
-                    trade_action
-                )
-        else:
-            if bucket_total >= 10 and bayes_prob < 0.40:
-                self.logger.warning(
-                    f"[{self.name}] ❌ BAYESIAN NEGATIVE EDGE VETO: {bayes_info} has posterior win prob {bayes_prob:.1%} < 40.0% "
-                    f"on mature sample of {bucket_total} trades. Rejecting trade candidate."
-                )
-                return self._build_veto_result(
-                    "NEGATIVE_BAYESIAN_EXPECTANCY",
-                    f"Bayesian win probability ({bayes_prob:.1%}) < 40.0% for bucket {regime_tag}:{strat_tag} ({bucket_total} trades)",
-                    trade_action
-                )
+        self.logger.info(
+            f"[{self.name}] 📊 Bayesian Telemetry ({regime_tag}:{strat_tag}, {bucket_total} trades): "
+            f"raw_prob={bayes_prob:.1%}, raw_mult=x{bayes_mult:.2f} -> veto disabled, locked to x1.00."
+        )
+        bayes_mult = 1.0
 
         # Expectancy Gate with Hysteresis (evaluates rolling window era if >= 10 trades, else lifetime if >= 30 trades)
         window_total = int(portfolio_data.get("window_trades_count", 0) or 0)
@@ -1888,40 +1841,61 @@ class RiskManager(BaseAgent):
         # Combine into dynamic risk percentage with a safe floor check
         # Orthogonal Factor 4: Online Bayesian Strategy Sizing (Pre-computed above for Expectancy Gate)
 
-        # Anti-Double Penalty for Bayes: If portfolio is already strictly throttled (portfolio_mult <= 0.45)
-        # and bayes_mult < 1.0, clamp bayes penalty floor to 0.85x to avoid double penalty starvation
-        effective_bayes_mult = max(0.90 if is_anti_bot_mr else 0.85, bayes_mult) if (portfolio_mult <= 0.45 and bayes_mult < 1.0) else (max(0.90, bayes_mult) if is_anti_bot_mr else bayes_mult)
+        # Orthogonal Factor 4: Bayesian telemetry locked to 1.0x (veto/sizing disabled)
+        effective_bayes_mult = 1.0
+
+        effective_account_dd = max(
+            daily_drawdown_pct * 100.0,
+            ((peak_bal - total_balance) / peak_bal * 100.0) if peak_bal > total_balance > 0 else 0.0
+        )
+        if effective_account_dd >= 25.0:
+            msg = (
+                f"CATASTROPHIC_DD_HALT: Account drawdown {effective_account_dd:.2f}% >= 25.0% emergency limit "
+                f"(Equity=${total_balance:.2f}, HWM=${peak_bal:.2f}). Manual restart and /reset_peak required."
+            )
+            self.logger.critical(f"[{self.name}] 🚨 CATASTROPHIC_DD_HALT VETO: {msg}")
+            return self._build_veto_result("CATASTROPHIC_DD_HALT", msg, "HOLD")
 
         dynamic_risk_pct = base_risk * signal_mult * market_mult * portfolio_mult * effective_bayes_mult
         # Lowered from 0.35 to 0.25 of base risk (0.375% for BALANCED, 0.50% for AGGRESSIVE)
         # to prevent mathematical deadlocks while preserving exchange minimum viable sizing
         min_viable_risk = base_risk * 0.25
 
+        # Soft Stepped DD Tiers (never deadlock between 8% and 25% DD):
+        # 15% <= DD < 25% -> hard floor 0.75% (strictly > min_viable_risk 0.375%)
+        #  8% <= DD < 15% -> target 1.0%, floor >= 0.75% (monotonicity above 15% tier)
+        dd_hard_floor = min(base_risk, 0.0075)
+        if 15.0 <= effective_account_dd < 25.0:
+            if dynamic_risk_pct < dd_hard_floor:
+                self.logger.info(
+                    f"[{self.name}] 🛡️ Stepped DD Floor (15-25%): Lifting dynamic risk from "
+                    f"{dynamic_risk_pct*100:.3f}% to {dd_hard_floor*100:.3f}% (DD={effective_account_dd:.2f}%)."
+                )
+                dynamic_risk_pct = dd_hard_floor
+        elif 8.0 <= effective_account_dd < 15.0:
+            dd_step_cap = min(base_risk, 0.010)
+            dynamic_risk_pct = min(dynamic_risk_pct, dd_step_cap)
+            if dynamic_risk_pct < dd_hard_floor:
+                dynamic_risk_pct = dd_hard_floor
+
         if dynamic_risk_pct < min_viable_risk:
-            # High-Conviction / Tier-A Setup Floor:
-            # Protect high-conviction trades (Cohort A or B, or Conviction >= 75%)
-            # when market friction is low (market_mult >= 0.85) and actual account drawdown is safe (< 12%).
-            # Clamp dynamic risk to min_viable_risk (preserving positive bayes edge if bayes_mult > 1.0).
+            # High-Conviction / Tier-A Setup Floor (active across DD < 25.0%, removing legacy -12% deadlock):
             is_high_conviction_setup = (
                 (trade_action == "ENTER" and (cohort == "A" or conviction >= 75))
                 or (trade_action == "REDUCE_SIZE" and (cohort in ["A", "B"] or conviction >= 75))
             )
-            effective_account_dd = max(
-                daily_drawdown_pct * 100.0,
-                ((peak_bal - total_balance) / peak_bal * 100.0) if peak_bal > total_balance > 0 else 0.0
-            )
-            if is_high_conviction_setup and market_mult >= 0.85 and effective_account_dd < 12.0:
-                boosted_floor = min_viable_risk * max(1.0, bayes_mult)
+            if is_high_conviction_setup and market_mult >= 0.85 and effective_account_dd < 25.0:
+                boosted_floor = min_viable_risk
                 self.logger.info(
                     f"[{self.name}] 🛡️ High-Conviction Floor applied: Boosting dynamic risk from "
                     f"{dynamic_risk_pct*100:.3f}% to {boosted_floor*100:.3f}% "
-                    f"(Cohort={cohort}, Conviction={conviction}%, Action={trade_action}, DD={effective_account_dd:.2f}%, Bayes=x{bayes_mult:.2f})"
+                    f"(Cohort={cohort}, Conviction={conviction}%, Action={trade_action}, DD={effective_account_dd:.2f}%, Bayes=x1.00)"
                 )
                 dynamic_risk_pct = boosted_floor
             else:
                 msg = (f"Dynamic risk ({dynamic_risk_pct*100:.3f}%) fell below minimum viable risk "
                        f"({min_viable_risk*100:.3f}%). Cumulative penalties (Signal x{signal_mult:.2f}, "
-                       f"DD x{dd_mult:.2f}, Qual x{quality_mult:.2f}, Kelly x{kelly_mult:.2f}, Bayes x{bayes_mult:.2f}) "
+                       f"DD x{dd_mult:.2f}, Qual x{quality_mult:.2f}, Kelly x{kelly_mult:.2f}, Bayes x1.00) "
                        f"suppress viable trade edge. Vetoing to protect capital.")
                 self.logger.warning(f"[{self.name}] 🚫 PENALTY_SUPPRESSION VETO: {msg}")
                 return self._build_veto_result("PENALTY_SUPPRESSION", msg, trade_action)
@@ -1936,7 +1910,7 @@ class RiskManager(BaseAgent):
             "market_mult": round(market_mult, 4),
             "dd_mult": round(dd_mult, 4),
             "kelly_mult": round(kelly_mult, 4),
-            "bayes_mult": round(bayes_mult, 4),
+            "bayes_mult": 1.0,
             "combined_mult": round(dynamic_risk_pct / base_risk, 4) if base_risk > 0 else 1.0
         }
 
@@ -1944,7 +1918,7 @@ class RiskManager(BaseAgent):
             f"[{self.name}] Final Risk: {dynamic_risk_pct*100:.2f}% (Base: {base_risk*100}%, Signal: x{signal_mult:.2f} "
             f"[Conf: x{conf_mult}, Action: x{effective_action_mult}], Market: x{market_mult:.2f}, "
             f"Portfolio: x{portfolio_mult:.2f} [DD: x{dd_mult}, Kelly: x{kelly_mult:.2f}], "
-            f"Bayes: x{bayes_mult:.2f} [{bayes_info}], Cohort: {cohort}, Cap: {risk_cap*100}%)"
+            f"Bayes: x1.00 [disabled; raw {bayes_info}], Cohort: {cohort}, Cap: {risk_cap*100}%)"
         )
 
         # ═══ Stage 6: Position Sizing (Canonical Math with Fee Integration) ═══
@@ -1958,20 +1932,30 @@ class RiskManager(BaseAgent):
         adverse_funding_per_contract = max(0.0, unit_funding_cost)
         effective_loss_per_contract = distance_to_sl + fee_loss_per_contract + adverse_funding_per_contract
 
+        hybrid_enabled = bool(getattr(config, "ENABLE_HYBRID_SUB100", True))
+        hybrid_min_notional = float(getattr(config, "HYBRID_MIN_NOTIONAL_USD", 45.0) or 45.0)
+        is_hybrid_tier_b = False
+        raw_tier_b_contracts = 0.0
+        target_tier_b_risk = risk_amount_usd
+
+        def _calc_tier_loss(c_val: float, use_tier_b: bool) -> float:
+            if c_val <= 0:
+                return 0.0
+            if use_tier_b and (c_val * execution_entry) < CLOB_MIN_NOTIONAL_USD:
+                entry_fn = max(c_val * execution_entry, 100.0)
+                sl_fn = max(c_val * sl_price, 100.0)
+                return c_val * (distance_to_sl + adverse_funding_per_contract) + (entry_fn + sl_fn) * taker_fee_pct
+            return c_val * effective_loss_per_contract
+
         if effective_loss_per_contract > 0:
             contracts = risk_amount_usd / effective_loss_per_contract
             notional_usd = contracts * execution_entry
             
-            # Nado DEX CLOB & Native Trigger Optimization ($108.50 / $105.50 Exchange Safe Bump - Block 04):
-            # If notional is below the exchange CLOB threshold ($35.00 <= notional_usd < safe_bump_target),
-            # conditionally bump notional to safe bump target ($108.50 for BTC/ETH, $105.50 for others) to pass exchange limit (avoiding error 2094),
-            # provided the resulting risk does not exceed hard_max_risk_usd ceiling (INVARIANT 1).
-            min_bump_threshold = float(getattr(config, "MIN_NOTIONAL_FLOOR_USD", 35.0) or 35.0)
+            # Nado DEX CLOB & Hybrid Tier A / Tier B Selection:
             clean_sym_b = str(symbol or _extract_cand_field(ceo_decision, "symbol", "")).replace('/', '-').upper()
             base_coin_b = clean_sym_b.split('-')[0].strip()
             target_bump_notional = CLOB_SAFE_BUMP_MAJORS_USD if base_coin_b in ("BTC", "ETH") else CLOB_SAFE_BUMP_USD
             is_trigger_bumped = False
-            max_allowed_risk_budget = hard_max_risk_usd
 
             is_production_mode = getattr(config, "SHADOW_MODE", False) or getattr(config, "NADO_LIVE_TRADING_ENABLED", False) or getattr(config, "LIVE_TRADING_ENABLED", False)
             raw_mn = derivatives_data.get("min_notional")
@@ -1981,60 +1965,81 @@ class RiskManager(BaseAgent):
                 bumped_contracts = bumped_notional / execution_entry if execution_entry > 0 else contracts
                 bumped_risk = bumped_contracts * effective_loss_per_contract
 
-                # INVARIANT 1: Wide-stop setups where bumped_risk > hard_max_risk_usd MUST NOT execute at market.
-                # Reject with MIN_NOTIONAL_RISK_CAP_VETO and invoke solve_optimal_pullback_entry (P*) with max_risk_usd = hard_max_risk_usd.
                 if bumped_risk > hard_max_risk_usd:
-                    effective_min_rr = float(min_rr_required if ('min_rr_required' in locals() and min_rr_required > 0) else profile_rules.get("min_rr", 1.40))
-                    p_star = solve_optimal_pullback_entry(
-                        direction=decision,
-                        current_price=current_price,
-                        structural_sl=sl_price,
-                        target_tp=tp_price,
-                        atr_15m=atr_14,
-                        max_sl_dist_pct=max_sl_dist_allowed,
-                        max_risk_usd=hard_max_risk_usd,
-                        min_notional_usd=target_bump_notional,
-                        min_net_rr=effective_min_rr,
-                        taker_fee_pct=fee_pct / 2.0 if ('fee_pct' in locals() and fee_pct > 0) else 0.0005,
-                    )
-                    sl_dist_pct = (distance_to_sl / execution_entry * 100.0) if execution_entry > 0 else 0.0
-                    if p_star is not None:
-                        msg = (
-                            f"MIN_NOTIONAL_RISK_CAP_VETO: Bumping {clean_sym_b} to exchange min notional (${target_bump_notional:.2f}) "
-                            f"causes dollar risk (${bumped_risk:.2f} USDC) to exceed hard cap (${hard_max_risk_usd:.2f} USDC) "
-                            f"due to wide structural SL ({sl_dist_pct:.2f}%). "
-                            f"Инверсный солвер P* рассчитал оптимальную цену отката P*=${p_star:.4f} с риском <= ${hard_max_risk_usd:.2f}. "
-                            f"Маршрутизировано в WAIT_FOR_PULLBACK."
-                        )
-                        self.logger.warning(f"[{self.name}] 🚫 MIN_NOTIONAL_RISK_CAP_VETO: {msg}")
-                        return self._build_veto_result(
-                            "MIN_NOTIONAL_RISK_CAP_VETO",
-                            msg,
-                            "WAIT_FOR_PULLBACK",
-                            target_pullback_price=p_star,
-                            sl_price=sl_price,
-                            tp_price=tp_price,
-                        )
-                    else:
-                        msg = (
-                            f"MIN_NOTIONAL_RISK_CAP_VETO: Bumping {clean_sym_b} to exchange min notional (${target_bump_notional:.2f}) "
-                            f"causes dollar risk (${bumped_risk:.2f} USDC) to exceed hard cap (${hard_max_risk_usd:.2f} USDC), "
-                            f"and solver confirmed no valid P* satisfies risk invariants. Discarded."
-                        )
-                        self.logger.warning(f"[{self.name}] 🚫 MIN_NOTIONAL_RISK_CAP_VETO: {msg}")
-                        return self._build_veto_result("MIN_NOTIONAL_RISK_CAP_VETO", msg, "HOLD")
+                    # Try Tier B Hybrid Software SL if notional fits [HYBRID_MIN_NOTIONAL_USD, safe_bump)
+                    if hybrid_enabled and notional_usd >= hybrid_min_notional:
+                        unit_pf = distance_to_sl + adverse_funding_per_contract
+                        fixed_min_fee_rt = 200.0 * taker_fee_pct
+                        c_tb = ((risk_amount_usd - fixed_min_fee_rt) / unit_pf) if (unit_pf > 0 and risk_amount_usd > fixed_min_fee_rt) else 0.0
+                        if c_tb > 0 and (c_tb * execution_entry) < 100.0 and (c_tb * sl_price) >= 100.0:
+                            c_tb = (risk_amount_usd - 100.0 * taker_fee_pct) / (unit_pf + sl_price * taker_fee_pct)
+                        tb_notional = c_tb * execution_entry
+                        if tb_notional >= hybrid_min_notional:
+                            is_hybrid_tier_b = True
+                            contracts = c_tb
+                            notional_usd = tb_notional
+                            raw_tier_b_contracts = c_tb
+                            target_tier_b_risk = _calc_tier_loss(c_tb, True)
+                            risk_amount_usd = target_tier_b_risk
+                            self.logger.info(
+                                f"[{self.name}] 🔀 Stage 6 Tier B HYBRID_SOFTWARE_SL selected for {clean_sym_b}: "
+                                f"notional=${notional_usd:.2f} in [${hybrid_min_notional:.2f}, ${target_bump_notional:.2f}), "
+                                f"bump risk ${bumped_risk:.2f} > cap ${hard_max_risk_usd:.2f}; 1R=${risk_amount_usd:.2f} (incl. Nado min fee)."
+                            )
 
-                max_allowed_bump_risk = hard_max_risk_usd
-                can_bump = (bumped_notional <= max_notional_usd) and (bumped_risk <= max_allowed_bump_risk)
-                if bumped_notional <= max_notional_usd and total_balance > 0 and can_bump:
-                    self.logger.info(
-                        f"[{self.name}] ⚡ Nado CLOB Optimization: Bumped notional from ${notional_usd:.2f} to ${bumped_notional:.2f} "
-                        f"to pass $101 exchange limit for CLOB and native SL/TP triggers (Risk: ${bumped_risk:.2f} <= ${hard_max_risk_usd:.2f})."
-                    )
-                    notional_usd = bumped_notional
-                    contracts = bumped_contracts
-                    risk_amount_usd = bumped_risk
-                    is_trigger_bumped = True
+                    if not is_hybrid_tier_b:
+                        effective_min_rr = float(min_rr_required if ('min_rr_required' in locals() and min_rr_required > 0) else profile_rules.get("min_rr", 1.40))
+                        p_star = solve_optimal_pullback_entry(
+                            direction=decision,
+                            current_price=current_price,
+                            structural_sl=sl_price,
+                            target_tp=tp_price,
+                            atr_15m=atr_14,
+                            max_sl_dist_pct=max_sl_dist_allowed,
+                            max_risk_usd=hard_max_risk_usd,
+                            min_notional_usd=target_bump_notional,
+                            min_net_rr=effective_min_rr,
+                            taker_fee_pct=fee_pct / 2.0 if ('fee_pct' in locals() and fee_pct > 0) else 0.0005,
+                        )
+                        sl_dist_pct = (distance_to_sl / execution_entry * 100.0) if execution_entry > 0 else 0.0
+                        if p_star is not None:
+                            msg = (
+                                f"MIN_NOTIONAL_RISK_CAP_VETO: Bumping {clean_sym_b} to exchange min notional (${target_bump_notional:.2f}) "
+                                f"causes dollar risk (${bumped_risk:.2f} USDC) to exceed hard cap (${hard_max_risk_usd:.2f} USDC) "
+                                f"due to wide structural SL ({sl_dist_pct:.2f}%). "
+                                f"Инверсный солвер P* рассчитал оптимальную цену отката P*=${p_star:.4f} с риском <= ${hard_max_risk_usd:.2f}. "
+                                f"Маршрутизировано в WAIT_FOR_PULLBACK."
+                            )
+                            self.logger.warning(f"[{self.name}] 🚫 MIN_NOTIONAL_RISK_CAP_VETO: {msg}")
+                            return self._build_veto_result(
+                                "MIN_NOTIONAL_RISK_CAP_VETO",
+                                msg,
+                                "WAIT_FOR_PULLBACK",
+                                target_pullback_price=p_star,
+                                sl_price=sl_price,
+                                tp_price=tp_price,
+                            )
+                        else:
+                            msg = (
+                                f"MIN_NOTIONAL_RISK_CAP_VETO: Bumping {clean_sym_b} to exchange min notional (${target_bump_notional:.2f}) "
+                                f"causes dollar risk (${bumped_risk:.2f} USDC) to exceed hard cap (${hard_max_risk_usd:.2f} USDC), "
+                                f"and solver confirmed no valid P* satisfies risk invariants. Discarded."
+                            )
+                            self.logger.warning(f"[{self.name}] 🚫 MIN_NOTIONAL_RISK_CAP_VETO: {msg}")
+                            return self._build_veto_result("MIN_NOTIONAL_RISK_CAP_VETO", msg, "HOLD")
+
+                if not is_hybrid_tier_b:
+                    max_allowed_bump_risk = hard_max_risk_usd
+                    can_bump = (bumped_notional <= max_notional_usd) and (bumped_risk <= max_allowed_bump_risk)
+                    if bumped_notional <= max_notional_usd and total_balance > 0 and can_bump:
+                        self.logger.info(
+                            f"[{self.name}] ⚡ Nado CLOB Optimization: Bumped notional from ${notional_usd:.2f} to ${bumped_notional:.2f} "
+                            f"to pass $101 exchange limit for CLOB and native SL/TP triggers (Risk: ${bumped_risk:.2f} <= ${hard_max_risk_usd:.2f})."
+                        )
+                        notional_usd = bumped_notional
+                        contracts = bumped_contracts
+                        risk_amount_usd = bumped_risk
+                        is_trigger_bumped = True
 
             # Hard Cap on Max Account Notional
             if notional_usd > max_notional_usd:
@@ -2194,11 +2199,26 @@ class RiskManager(BaseAgent):
                 msg = f"Market metadata incomplete: missing or non-positive size_increment ({size_increment}) for {symbol}. Refusing trade."
                 self.logger.warning(f"[{self.name}] 🚫 MARKET_METADATA_UNAVAILABLE VETO: {msg}")
                 return self._build_veto_result("MARKET_METADATA_UNAVAILABLE", msg, trade_action)
+            _DEFAULT_SIZE_INCS = {
+                "LIT-USD": 1.0,
+                "SOL-USD": 0.1,
+                "HYPE-USD": 0.1,
+                "ZEC-USD": 0.01,
+                "BNB-USD": 0.005,
+                "ETH-USD": 0.001,
+                "QQQ-USD": 0.002,
+                "XAUT-USD": 0.001,
+                "BTC-USD": 0.00005,
+            }
+            _canon_inc_sym = str(symbol or "").replace("/", "-").strip().upper()
+            if "-" not in _canon_inc_sym and _canon_inc_sym:
+                _canon_inc_sym = f"{_canon_inc_sym}-USD"
+            fallback_inc = _DEFAULT_SIZE_INCS.get(_canon_inc_sym, 0.001)
             self.logger.warning(
                 f"[{self.name}] ⚠️ Missing or non-positive size_increment in derivatives_data for {symbol}. "
-                f"Defaulting to safe fallback 0.001."
+                f"Defaulting to safe fallback {fallback_inc}."
             )
-            size_increment = 0.001
+            size_increment = fallback_inc
         if is_strict_metadata and price_increment <= 0:
             msg = f"Market metadata incomplete: missing or non-positive price_increment ({price_increment}) for {symbol}. Refusing trade."
             self.logger.warning(f"[{self.name}] 🚫 MARKET_METADATA_UNAVAILABLE VETO: {msg}")
@@ -2212,14 +2232,33 @@ class RiskManager(BaseAgent):
             decimals = len(step_str.split(".")[1]) if "." in step_str else 0
             contracts = round(steps * size_increment, min(decimals, 8))
 
-            # Defect 2 Fix: Quantization Risk Cap Verification (1R Homogeneity)
-            post_quant_risk = contracts * effective_loss_per_contract
+            # Defect 2 Fix & Tier B Quantization Guard (1R Homogeneity & <= 15% Distortion)
+            post_quant_risk = _calc_tier_loss(contracts, is_hybrid_tier_b)
+            if is_hybrid_tier_b:
+                ref_tb_risk = target_tier_b_risk if target_tier_b_risk > 0 else risk_amount_usd
+                quant_distortion = abs(post_quant_risk - ref_tb_risk) / ref_tb_risk if ref_tb_risk > 0 else 1.0
+                if contracts <= 0 or quant_distortion > 0.15:
+                    msg = (
+                        f"ROUNDING_RISK_DISTORTION: Floor quantization by size_increment={size_increment} "
+                        f"changed Tier B {symbol} contracts ({raw_tier_b_contracts:.6f} -> {contracts}, "
+                        f"1R ${ref_tb_risk:.2f} -> ${post_quant_risk:.2f}, distortion={quant_distortion*100:.1f}% > 15.0%)."
+                    )
+                    self.logger.warning(f"[{self.name}] 🚫 ROUNDING_RISK_DISTORTION VETO: {msg}")
+                    return self._build_veto_result("ROUNDING_RISK_DISTORTION", msg, trade_action)
+
             if post_quant_risk > hard_max_risk_usd:
                 # Attempt stepping down 1 size_increment
                 stepped_down = round(contracts - size_increment, min(decimals, 8))
                 stepped_notional = round(stepped_down * execution_entry, 2)
-                stepped_risk = stepped_down * effective_loss_per_contract
-                if stepped_down > 0 and stepped_notional >= CLOB_MIN_NOTIONAL_USD and stepped_risk <= hard_max_risk_usd:
+                stepped_risk = _calc_tier_loss(stepped_down, is_hybrid_tier_b)
+                req_min_not = hybrid_min_notional if is_hybrid_tier_b else CLOB_MIN_NOTIONAL_USD
+                if stepped_down > 0 and stepped_notional >= req_min_not and stepped_risk <= hard_max_risk_usd:
+                    if is_hybrid_tier_b:
+                        ref_tb_risk = target_tier_b_risk if target_tier_b_risk > 0 else risk_amount_usd
+                        step_dist = abs(stepped_risk - ref_tb_risk) / ref_tb_risk if ref_tb_risk > 0 else 1.0
+                        if step_dist > 0.15:
+                            msg = f"ROUNDING_RISK_DISTORTION: Step-down distorted 1R by {step_dist*100:.1f}% (> 15.0%)."
+                            return self._build_veto_result("ROUNDING_RISK_DISTORTION", msg, trade_action)
                     contracts = stepped_down
                     notional_usd = stepped_notional
                     risk_amount_usd = round(stepped_risk, 2)
@@ -2235,7 +2274,7 @@ class RiskManager(BaseAgent):
                         atr_15m=atr_14,
                         max_sl_dist_pct=max_sl_dist_allowed,
                         max_risk_usd=hard_max_risk_usd,
-                        min_notional_usd=CLOB_MIN_NOTIONAL_USD,
+                        min_notional_usd=req_min_not,
                         min_net_rr=effective_min_rr,
                         taker_fee_pct=taker_fee_pct if ('taker_fee_pct' in locals() and taker_fee_pct > 0) else 0.0005,
                     )
@@ -2321,7 +2360,7 @@ class RiskManager(BaseAgent):
             msg = f"Calculated contracts ({contracts}) is below exchange minimum size ({min_size})."
             self.logger.warning(f"[{self.name}] 🚫 MIN_SIZE VETO: {msg}")
             return self._build_veto_result("MIN_SIZE", msg, trade_action)
-        elif notional_usd < CLOB_SAFE_BUMP_USD:
+        elif (not is_hybrid_tier_b) and notional_usd < CLOB_SAFE_BUMP_USD:
             NADO_SIZE_INCREMENTS = {
                 "LIT-USD": 1.0,
                 "SOL-USD": 0.1,
@@ -2377,6 +2416,40 @@ class RiskManager(BaseAgent):
                 margin_usd = bump_margin
                 margin_pct = round((margin_usd / total_balance) * 100 if total_balance > 0 else 0, 2)
                 is_trigger_bumped = True
+            elif hybrid_enabled and notional_usd >= hybrid_min_notional and notional_usd <= max_notional_usd and margin_usd <= available_margin:
+                # Fallback to Tier B Hybrid Software SL when Stage 8 bump exceeds risk/margin cap
+                unit_pf = distance_to_sl + adverse_funding_per_contract
+                fixed_min_fee_rt = 200.0 * taker_fee_pct
+                c_tb = ((risk_amount_usd - fixed_min_fee_rt) / unit_pf) if (unit_pf > 0 and risk_amount_usd > fixed_min_fee_rt) else 0.0
+                if c_tb > 0 and (c_tb * execution_entry) < 100.0 and (c_tb * sl_price) >= 100.0:
+                    c_tb = (risk_amount_usd - 100.0 * taker_fee_pct) / (unit_pf + sl_price * taker_fee_pct)
+                tb_steps = math.floor(round(c_tb / effective_inc, 8))
+                tb_contracts = round(tb_steps * effective_inc, min(decimals, 8))
+                tb_notional = round(tb_contracts * execution_entry, 2)
+                ref_tb_risk = _calc_tier_loss(c_tb, True)
+                post_tb_risk = _calc_tier_loss(tb_contracts, True)
+                tb_dist = abs(post_tb_risk - ref_tb_risk) / ref_tb_risk if ref_tb_risk > 0 else 1.0
+                if tb_contracts <= 0 or tb_dist > 0.15:
+                    msg = (
+                        f"ROUNDING_RISK_DISTORTION: Tier B fallback floor quantization on {symbol} "
+                        f"distorted 1R risk by {tb_dist*100:.1f}% (> 15.0% limit)."
+                    )
+                    self.logger.warning(f"[{self.name}] 🚫 ROUNDING_RISK_DISTORTION VETO: {msg}")
+                    return self._build_veto_result("ROUNDING_RISK_DISTORTION", msg, trade_action)
+                if tb_notional < hybrid_min_notional:
+                    msg = f"VETO: MIN_NOTIONAL (${tb_notional:.2f} < ${hybrid_min_notional:.2f} Tier B hybrid floor)."
+                    self.logger.warning(f"[{self.name}] 🚫 MIN_NOTIONAL VETO: {msg}")
+                    return self._build_veto_result("MIN_NOTIONAL", msg, trade_action)
+                is_hybrid_tier_b = True
+                contracts = tb_contracts
+                notional_usd = tb_notional
+                risk_amount_usd = round(post_tb_risk, 2)
+                margin_usd = round(notional_usd / effective_leverage if effective_leverage > 0 else notional_usd, 2)
+                margin_pct = round((margin_usd / total_balance) * 100 if total_balance > 0 else 0, 2)
+                self.logger.info(
+                    f"[{self.name}] 🔀 Stage 8 Tier B HYBRID_SOFTWARE_SL selected: notional=${notional_usd:.2f}, "
+                    f"contracts={contracts}, 1R=${post_tb_risk:.2f}."
+                )
             else:
                 effective_min_rr = float(min_rr_required if ('min_rr_required' in locals() and min_rr_required > 0) else profile_rules.get("min_rr", 1.40))
                 p_star = solve_optimal_pullback_entry(
@@ -2424,14 +2497,15 @@ class RiskManager(BaseAgent):
             self.logger.warning(f"[{self.name}] ❌ INSUFFICIENT MARGIN VETO: {msg}")
             return self._build_veto_result("INSUFFICIENT_BALANCE", msg, trade_action)
 
-        if notional_usd < CLOB_MIN_NOTIONAL_USD:
-            msg = f"VETO: MIN_NOTIONAL (${notional_usd:.2f} < ${CLOB_MIN_NOTIONAL_USD:.2f} exchange CLOB min_size). Refusing order."
+        min_req_notional_s8 = hybrid_min_notional if is_hybrid_tier_b else CLOB_MIN_NOTIONAL_USD
+        if notional_usd < min_req_notional_s8:
+            msg = f"VETO: MIN_NOTIONAL (${notional_usd:.2f} < ${min_req_notional_s8:.2f} minimum floor). Refusing order."
             self.logger.warning(f"[{self.name}] 🚫 MIN_NOTIONAL VETO: {msg}")
             return self._build_veto_result("MIN_NOTIONAL", msg, trade_action)
 
-        # Post-Quantization Guard for Nado CLOB (Block 04):
+        # Post-Quantization Guard for Nado CLOB (Tier A only; Tier B stays sub-100 software SL)
         actual_notional = round(contracts * execution_entry, 2)
-        if actual_notional < CLOB_MIN_NOTIONAL_USD and (is_production_mode or raw_min_notional is not None):
+        if (not is_hybrid_tier_b) and actual_notional < CLOB_MIN_NOTIONAL_USD and (is_production_mode or raw_min_notional is not None):
             bumped_contracts = round(contracts + effective_inc, min(decimals, 8))
             bumped_notional = round(bumped_contracts * execution_entry, 2)
             bumped_risk = round(bumped_contracts * effective_loss_per_contract, 2)
@@ -2445,15 +2519,15 @@ class RiskManager(BaseAgent):
             notional_usd = bumped_notional
             risk_amount_usd = bumped_risk
 
-        # Re-anchor risk_amount_usd to actual rounded contracts
-        actual_planned_risk_usd = contracts * effective_loss_per_contract
+        # Re-anchor risk_amount_usd to actual rounded contracts (Tier A linear or Tier B min-fee aware)
+        actual_planned_risk_usd = _calc_tier_loss(contracts, is_hybrid_tier_b)
         if actual_planned_risk_usd > hard_max_risk_usd:
             step_size = size_increment if size_increment > 0 else (effective_inc if 'effective_inc' in locals() else 0.001)
             dec = decimals if 'decimals' in locals() else 8
             stepped_down = round(contracts - step_size, min(dec, 8))
             stepped_notional = round(stepped_down * execution_entry, 2)
-            stepped_risk = stepped_down * effective_loss_per_contract
-            if stepped_down > 0 and stepped_notional >= CLOB_MIN_NOTIONAL_USD and stepped_risk <= hard_max_risk_usd:
+            stepped_risk = _calc_tier_loss(stepped_down, is_hybrid_tier_b)
+            if stepped_down > 0 and stepped_notional >= min_req_notional_s8 and stepped_risk <= hard_max_risk_usd:
                 contracts = stepped_down
                 notional_usd = stepped_notional
                 actual_planned_risk_usd = stepped_risk
@@ -2467,7 +2541,7 @@ class RiskManager(BaseAgent):
                     atr_15m=atr_14,
                     max_sl_dist_pct=max_sl_dist_allowed,
                     max_risk_usd=hard_max_risk_usd,
-                    min_notional_usd=CLOB_MIN_NOTIONAL_USD,
+                    min_notional_usd=min_req_notional_s8,
                     min_net_rr=effective_min_rr,
                     taker_fee_pct=taker_fee_pct if ('taker_fee_pct' in locals() and taker_fee_pct > 0) else 0.0005,
                 )
@@ -2557,18 +2631,20 @@ class RiskManager(BaseAgent):
             self.logger.warning(f"[{self.name}] ❌ EXCESSIVE_STRESS_RISK VETO: {msg}")
             return self._build_veto_result("EXCESSIVE_STRESS_RISK", msg, trade_action)
 
-        # ═══ Stage 8 Final Verification: Enforce Minimum Viable Floor ($40.00) ═══
+        # ═══ Stage 8 Final Verification: Enforce Tier A ($101) or Tier B ($45) Floor ═══
         notional_usd = round(contracts * execution_entry, 2)
-        if notional_usd < CLOB_MIN_NOTIONAL_USD:
+        final_min_notional = hybrid_min_notional if is_hybrid_tier_b else CLOB_MIN_NOTIONAL_USD
+        if notional_usd < final_min_notional:
             msg = (
-                f"VETO: MIN_NOTIONAL (${notional_usd:.2f} < ${CLOB_MIN_NOTIONAL_USD:.2f} exchange CLOB min_size). "
-                f"Final verified notional is below exchange minimum notional floor (${CLOB_MIN_NOTIONAL_USD:.2f})."
+                f"VETO: MIN_NOTIONAL (${notional_usd:.2f} < ${final_min_notional:.2f} minimum floor). "
+                f"Final verified notional is below minimum notional floor (${final_min_notional:.2f})."
             )
             self.logger.warning(f"[{self.name}] 🚫 MIN_NOTIONAL VETO: {msg}")
             return self._build_veto_result("MIN_NOTIONAL", msg, trade_action)
 
-        is_software_tpsl = False
-        final_reasoning = f"Math calculated based on {profile_name} profile. SL={sl_price}, TP={tp_price}, RR={rr_ratio}"
+        is_software_tpsl = bool(is_hybrid_tier_b)
+        execution_mode = "HYBRID_SOFTWARE_SL" if is_software_tpsl else "NATIVE_TPSL"
+        final_reasoning = f"Math calculated based on {profile_name} profile [{execution_mode}]. SL={sl_price}, TP={tp_price}, RR={rr_ratio}"
         planned_price_risk_usd = round(contracts * distance_to_sl, 2)
 
         # Final fail-closed guard against any risk leakage above hard_max_risk_usd
@@ -2586,7 +2662,7 @@ class RiskManager(BaseAgent):
             "software_tpsl": is_software_tpsl,
             "use_software_tpsl": is_software_tpsl,
             "software_sl_tp_only": is_software_tpsl,
-            "execution_mode": "SOFTWARE_TPSL" if is_software_tpsl else "NATIVE_TPSL",
+            "execution_mode": execution_mode,
             "risk_amount_usd": risk_amount_usd,
             "approved_risk_usd": risk_amount_usd,
             "hard_max_risk_usd": hard_max_risk_usd,

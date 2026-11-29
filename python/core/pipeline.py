@@ -80,7 +80,7 @@ def is_risk_free_position(pos: dict) -> bool:
     if not isinstance(pos, dict):
         return False
     state = str(pos.get("protection_state") or pos.get("state") or "").upper()
-    if "PENDING" not in state and any(k in state for k in ("BREAK_EVEN", "TRAILING", "TIME_STOP_BE")):
+    if "PENDING" not in state and any(k in state for k in ("BREAK_EVEN", "LATE_BE", "TRAILING", "TIME_STOP_BE")):
         return True
     plan = pos.get("partial_tp_plan")
     if isinstance(plan, dict) and plan.get("be_activated"):
@@ -760,6 +760,7 @@ class TradingPipeline:
 
                     if (
                         is_pullback_route
+                        and bool(getattr(config, "ENABLE_PULLBACK_WATCHLIST", False))
                         and target_pb_dir in ["LONG", "SHORT"]
                         and not getattr(config, "ANTI_BOT_MODE", False)
                         and not is_retest
@@ -826,6 +827,24 @@ class TradingPipeline:
                     self.services.logger.warning(
                         f"[Pre-Debate Gate] 🛑 Bypassing Stage 4 debates on {symbol}: {viability_reason} Preserving LLM tokens."
                     )
+                    if "CATASTROPHIC_DD_HALT" in str(viability_reason).upper():
+                        import time as _t_dd
+                        last_alert = float(getattr(self, "_last_catastrophic_dd_alert_ts", 0.0) or 0.0)
+                        if (_t_dd.time() - last_alert) >= 1800.0:
+                            self._last_catastrophic_dd_alert_ts = _t_dd.time()
+                            try:
+                                eq_dd = float(portfolio_data.get("total_usd", portfolio_data.get("equity", 0.0)) or 0.0)
+                                pk_dd = float(portfolio_data.get("peak_balance", 0.0) or 0.0)
+                                dd_msg = (
+                                    f"🚨 *CATASTROPHIC DRAWDOWN HALT (>= 25%)*\n\n"
+                                    f"⛔ Торговля остановлена до ручного сброса HWM.\n"
+                                    f"💵 *Equity:* `${eq_dd:,.2f}` | *HWM:* `${pk_dd:,.2f}`\n"
+                                    f"📝 `{viability_reason}`\n\n"
+                                    f"Используйте `/reset_peak` для явного сброса HWM при перезапуске."
+                                )
+                                await self.services.tg_sender.send_message(dd_msg)
+                            except Exception:
+                                pass
                     self._record_candidate_snapshot(
                         candidate_id=candidate_id,
                         symbol=symbol,
@@ -872,7 +891,8 @@ class TradingPipeline:
                 is_anti_bot_gate = bool(getattr(config, "ANTI_BOT_MODE", False) or strategy_mode == "MEAN_REVERSION")
 
                 if (
-                    not is_retest
+                    bool(getattr(config, "ENABLE_PULLBACK_WATCHLIST", False))
+                    and not is_retest
                     and not is_anti_bot_gate
                     and str(detected_regime).upper() not in ["RANGE_CHOPPY", "CHOP"]
                     and target_dir_gate in ["LONG", "SHORT"]
@@ -1218,6 +1238,7 @@ class TradingPipeline:
                         final_trade_decision.trade_action == "WAIT_FOR_PULLBACK"
                         and final_trade_decision.decision in ["LONG", "SHORT"]
                         and strategy_mode != "MEAN_REVERSION"
+                        and bool(getattr(config, "ENABLE_PULLBACK_WATCHLIST", False))
                         and not getattr(config, "ANTI_BOT_MODE", False)
                         and not is_retest
                     ):
@@ -1467,6 +1488,11 @@ class TradingPipeline:
                         # Автоматическая торговля 24/7 (полностью автономный режим)
                         atr_14_val = float(market_data.get("indicators", {}).get("atr_14", 0) or 0)
                         approved_risk_val = float(risk_verdict.get("approved_risk_usd") or risk_verdict.get("risk_amount_usd") or 0.0)
+                        entry_type_str = "PULLBACK_RETEST" if is_retest else "DIRECT_SCAN"
+                        exec_mode_str = str(
+                            risk_verdict.get("execution_mode")
+                            or ("HYBRID_SOFTWARE_SL" if (risk_verdict.get("use_software_tpsl") or risk_verdict.get("is_software_tpsl")) else "NATIVE_TPSL")
+                        ).upper()
                         taker_fee_val = float(market_data.get("derivatives_data", {}).get("taker_fee_pct") or 0.0005)
                         try:
                             trade_success = await self.services.trading_service.open_position(
@@ -1499,6 +1525,9 @@ class TradingPipeline:
                                 macro_range_score=float(macro_cache.get("regime_verdict", {}).get("range_score", 0.0) or 0.0) if 'macro_cache' in locals() and isinstance(macro_cache, dict) else 0.0,
                                 use_software_tpsl=bool(risk_verdict.get("use_software_tpsl") or risk_verdict.get("is_software_tpsl", False)),
                                 software_sl_tp_only=bool(risk_verdict.get("software_sl_tp_only") or risk_verdict.get("is_software_tpsl", False)),
+                                execution_mode=exec_mode_str,
+                                entry_type=entry_type_str,
+                                is_pullback_retest=bool(is_retest),
                                 hard_max_risk_usd=float(risk_verdict.get("hard_max_risk_usd") or 0.0)
                             )
                         except Exception as e:
@@ -1533,6 +1562,8 @@ class TradingPipeline:
                                 active_pos["cohort"] = risk_verdict.get("cohort", "UNKNOWN")
                                 active_pos["applied_multipliers"] = risk_verdict.get("applied_multipliers", {})
                                 active_pos["strategy_mode"] = str(strategy_mode or "UNKNOWN").upper()
+                                active_pos["execution_mode"] = exec_mode_str
+                                active_pos["entry_type"] = entry_type_str
                                 active_pos["is_anti_bot"] = bool(getattr(config, "ANTI_BOT_MODE", False) or strategy_mode == "MEAN_REVERSION")
                                 active_pos["macro_regime"] = str(detected_regime or "UNKNOWN").upper()
                                 active_pos["entry_quality"] = float(entry_qual or 0.0)
@@ -1704,12 +1735,27 @@ class TradingPipeline:
                         tracker.record_rejection(veto_cat)
                         log_retest_failure(f"RiskManager: {veto_cat} ({risk_verdict.get('reasoning')})")
 
+                        if veto_cat == "CATASTROPHIC_DD_HALT":
+                            last_alert = float(getattr(self, "_last_catastrophic_dd_alert_ts", 0.0) or 0.0)
+                            if (time.time() - last_alert) >= 1800.0:
+                                self._last_catastrophic_dd_alert_ts = time.time()
+                                try:
+                                    await self.services.tg_sender.send_message(
+                                        f"🚨 *CATASTROPHIC DRAWDOWN HALT (>= 25%)*\n\n"
+                                        f"🪙 *Symbol:* `{symbol}`\n"
+                                        f"📝 `{risk_verdict.get('reasoning', '')}`\n\n"
+                                        f"Используйте `/reset_peak` для ручного сброса HWM при перезапуске."
+                                    )
+                                except Exception:
+                                    pass
+
                         # Register in Pullback Watchlist if Risk Manager routed to WAIT_FOR_PULLBACK
                         # (e.g. DISTANCE_TO_STRUCTURE_VETO or POOR_RISK_REWARD)
                         if (
                             risk_verdict.get("trade_action") == "WAIT_FOR_PULLBACK"
                             and final_trade_decision.decision in ["LONG", "SHORT"]
                             and strategy_mode != "MEAN_REVERSION"
+                            and bool(getattr(config, "ENABLE_PULLBACK_WATCHLIST", False))
                             and not getattr(config, "ANTI_BOT_MODE", False)
                             and not is_retest
                         ):
@@ -2755,6 +2801,8 @@ class TradingPipeline:
         Monitors lightweight live price (0 LLM tokens) in background fast radar loop.
         """
         from core.config import config
+        if not bool(getattr(config, "ENABLE_PULLBACK_WATCHLIST", False)):
+            return
         if strategy_mode == "MEAN_REVERSION" or getattr(config, "ANTI_BOT_MODE", False) is True:
             return
 
@@ -3069,6 +3117,10 @@ class TradingPipeline:
         
         Returns: (triggered: bool, symbol: str, reason: str)
         """
+        from core.config import config
+        if not bool(getattr(config, "ENABLE_PULLBACK_WATCHLIST", False)):
+            return False, "", ""
+
         if not self._pullback_watchlist:
             return False, "", ""
 

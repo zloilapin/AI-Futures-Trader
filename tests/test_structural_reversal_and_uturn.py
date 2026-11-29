@@ -536,7 +536,7 @@ async def test_watchlist_individual_symbol_choch_invalidation():
     pipeline.services.fetcher.fetch_ohlcv = AsyncMock(return_value=ohlcv_mock)
 
     # Patch evaluate_structural_reversal_state to simulate individual Bullish CHoCH reversal
-    with patch.object(
+    with patch("core.config.config.ENABLE_PULLBACK_WATCHLIST", True), patch.object(
         DeterministicGuard,
         "evaluate_structural_reversal_state",
         return_value={

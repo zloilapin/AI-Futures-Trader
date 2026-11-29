@@ -103,8 +103,18 @@ def estimate_total_loss(
     # Base price loss
     price_loss = round(c * abs(entry - sl), 4)
 
-    # Round-trip taker fee (entry taker + exit taker)
-    fee_loss = round(c * (entry + sl) * fee_rate, 4)
+    # Round-trip taker fee (entry taker + exit taker).
+    # For Tier B (< CLOB_MIN_NOTIONAL_USD), Nado enforces minimum taker fee notional ($100.0) per side.
+    from core.config import CLOB_MIN_NOTIONAL_USD, config as _cfg
+    _hybrid_enabled = bool(getattr(_cfg, "ENABLE_HYBRID_SUB100", True))
+    _entry_notional = c * entry
+    _exit_notional = c * sl
+    if _hybrid_enabled and 0.0 < _entry_notional < CLOB_MIN_NOTIONAL_USD:
+        _entry_fee_notional = max(_entry_notional, 100.0)
+        _exit_fee_notional = max(_exit_notional, 100.0)
+        fee_loss = round((_entry_fee_notional + _exit_fee_notional) * fee_rate, 4)
+    else:
+        fee_loss = round(c * (entry + sl) * fee_rate, 4)
 
     # Slippage stress on stop-loss market execution
     slippage_stress = round(c * sl * slip_rate, 4)

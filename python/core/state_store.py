@@ -16,6 +16,33 @@ class StateStore:
     _base_dir_override: Any = None
 
     @classmethod
+    def _configured_memory_dir(cls) -> Any:
+        raw_dir = os.getenv("BOT_MEMORY_DIR", "").strip()
+        if not raw_dir:
+            try:
+                from core.config import config as _cfg
+                raw_dir = str(getattr(_cfg, "BOT_MEMORY_DIR", "") or "").strip()
+            except Exception:
+                raw_dir = ""
+        if not raw_dir:
+            return None
+        clean = raw_dir.replace("\\", "/").strip().rstrip("/")
+        if clean.startswith("./"):
+            clean = clean[2:]
+        if clean in ("data/memory", "python/data/memory"):
+            return None
+        if os.path.isabs(raw_dir):
+            return os.path.normcase(os.path.abspath(raw_dir))
+        base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        if clean.startswith("python/"):
+            clean = clean[7:]
+        return os.path.normcase(os.path.abspath(os.path.join(base_dir, clean)))
+
+    @classmethod
+    def get_memory_dir(cls) -> str:
+        return cls._normalize_path("data/memory")
+
+    @classmethod
     def _normalize_path(cls, filepath: str) -> str:
         if cls._base_dir_override:
             base_dir = cls._base_dir_override
@@ -39,6 +66,16 @@ class StateStore:
         base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         if filepath.startswith("python/") or filepath.startswith("python\\"):
             filepath = filepath[7:]
+        norm_rel = filepath.replace("\\", "/")
+        if norm_rel.startswith("./"):
+            norm_rel = norm_rel[2:]
+        if norm_rel == "data/memory" or norm_rel.startswith("data/memory/"):
+            custom_mem_dir = cls._configured_memory_dir()
+            if custom_mem_dir:
+                subpath = norm_rel[len("data/memory"):].lstrip("/")
+                target = os.path.join(custom_mem_dir, subpath) if subpath else custom_mem_dir
+                os.makedirs(target if not subpath else os.path.dirname(target), exist_ok=True)
+                return os.path.normcase(os.path.abspath(target))
         return os.path.normcase(os.path.abspath(os.path.join(base_dir, filepath)))
 
     @classmethod

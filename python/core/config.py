@@ -127,6 +127,48 @@ class Settings(BaseSettings):
     SENTINEL_TRAIL_DISTANCE_ATR: float = Field(default=2.0)
     SENTINEL_MIN_IMPROVE_ATR: float = Field(default=0.25)
     SENTINEL_FAST_POLL_SEC: int = Field(default=5, ge=1)
+
+    # Хирургический патч 627d8d1 + гибридный контур Tier A / Tier B
+    ENABLE_LATE_BE: bool = Field(
+        default=True,
+        description="Enable late break-even stop relocation strictly after LATE_BE_MFE_R is reached."
+    )
+    LATE_BE_MFE_R: float = Field(
+        default=1.5,
+        ge=0.0,
+        description="Minimum favorable excursion (R-multiple) before triggering Late Break-Even."
+    )
+    LATE_BE_LOCK_R: float = Field(
+        default=0.15,
+        ge=0.0,
+        description="R-multiple profit floor locked when Late Break-Even triggers (+0.15R covers fees)."
+    )
+    ENABLE_BOOSTER1_TP_CAP: bool = Field(
+        default=False,
+        description="Enable Profit Booster #1 48h macro box TP capping (disabled by default)."
+    )
+    GEOMETRY_SCALE: float = Field(
+        default=1.0,
+        gt=0.0,
+        description="Uniform multiplier for SL and TP distances preserving R:R and dollar 1R."
+    )
+    ENABLE_PULLBACK_WATCHLIST: bool = Field(
+        default=False,
+        description="Enable Pullback Watchlist P* retest routing."
+    )
+    ENABLE_HYBRID_SUB100: bool = Field(
+        default=True,
+        description="Enable Tier B software SL/TP execution for positions below CLOB_SAFE_BUMP_USD down to HYBRID_MIN_NOTIONAL_USD."
+    )
+    HYBRID_MIN_NOTIONAL_USD: float = Field(
+        default=45.0,
+        gt=0.0,
+        description="Minimum order notional in USD for Tier B HYBRID_SOFTWARE_SL execution."
+    )
+    ENABLE_PARTIAL_TP: bool = Field(
+        default=False,
+        description="Enable partial take-profit tiers (disabled by default; 100% size runs to final TP)."
+    )
     
     # Настройки времени сна
     TIMEZONE_OFFSET: int = Field(default=3)
@@ -155,6 +197,19 @@ class Settings(BaseSettings):
     # Блокировка сделок Когорты D (низкая уверенность + REDUCE_SIZE) из-за отрицательного матожидания E(R) < 0
     BLOCK_COHORT_D_TRADES: bool = Field(default=True)
 
+    # Изоляция и настройки контура M2_SQUEEZE_TAIL
+    BOT_MEMORY_DIR: str = Field(default="python/data/memory")
+    ENABLE_TELEGRAM_LISTENER: bool = Field(default=True)
+    TELEGRAM_ALERT_PREFIX: str = Field(default="")
+    M2_SYMBOLS: str = Field(default="BTC-USD,ETH-USD,SOL-USD,ZEC-USD,HYPE-USD")
+    M2_DIR_CAP: int = Field(default=2)
+    M2_RISK_PCT: float = Field(default=3.0)
+    M2_EXECUTION_POLICY: str = Field(default="NATIVE_ONLY")
+    M2_MIN_NOTIONAL_USD: float = Field(default=101.0)
+    M2_MAX_DD_HALT_PCT: float = Field(default=60.0)
+    M2_SLIPPAGE_PCT: float = Field(default=0.0005)
+    M2_TAKER_FEE_PER_SIDE: float = Field(default=0.00035)
+
     model_config = SettingsConfigDict(
         env_file=".env", 
         env_file_encoding="utf-8", 
@@ -171,7 +226,8 @@ class Settings(BaseSettings):
 
 # Глобальный экземпляр конфига для импорта в другие модули
 try:
-    config = Settings()
+    _custom_env_file = os.getenv("TRADING_ENV_FILE", "").strip()
+    config = Settings(_env_file=_custom_env_file) if _custom_env_file else Settings()
 except Exception as e:
     print(f"❌ [Config] Ошибка конфигурации среды: {e}")
     # Fallback for when we're just parsing AST or initializing docs without .env

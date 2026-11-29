@@ -1,5 +1,5 @@
 from abc import ABC, abstractmethod
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional
 
 class BaseTradingService(ABC):
     """
@@ -24,13 +24,13 @@ class BaseTradingService(ABC):
         direction: str, 
         entry_price: float, 
         size_usd: float, 
-        tp_price: float, 
+        tp_price: Optional[float], 
         sl_price: float, 
         leverage: int, 
         original_thesis: str = "", 
         contracts: float = 0.0, 
         atr_value: float = 0.0,
-        max_slippage_pct: float = None,
+        max_slippage_pct: Optional[float] = None,
         approved_risk_usd: float = 0.0,
         taker_fee_pct: float = 0.0005
     ) -> bool:
@@ -47,7 +47,14 @@ class BaseTradingService(ABC):
         """Manually closes a position. Returns (success_bool, message_string)."""
         pass
         
-    async def emergency_protect_risk_breach(self, symbol: str, approved_risk: float = 0.0, actual_risk: float = 0.0) -> tuple:
+    async def emergency_protect_risk_breach(
+        self,
+        symbol: str,
+        approved_risk: float = 0.0,
+        actual_risk: float = 0.0,
+        reason: Optional[str] = None,
+        contracts: Optional[float] = None,
+    ) -> tuple:
         """Emergency handler when post-fill actual risk violates approved risk budget. Returns (success_bool, pnl)."""
         return await self.force_close_position(symbol, bypass_check=True)
 

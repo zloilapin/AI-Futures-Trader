@@ -243,24 +243,25 @@ async def test_watchlist_p_star_strict_buffer():
         }
     }
 
-    # Case A: Price is at $2,008.00 (inside 0.25*ATR corridor $1990-$2010, but outside 0.05% buffer $2001.00)
-    pipeline.services.fetcher.fetch_ohlcv = AsyncMock(return_value={
-        "current_price": 2008.0,
-        "candles_20": [{"open": 2012.0, "high": 2015.0, "low": 2006.0, "close": 2008.0}]
-    })
-    triggered, sym, reason = await pipeline.check_pullback_watchlist()
-    assert triggered is False
-    assert "ETH-USD" in pipeline._pullback_watchlist
+    with patch("core.config.config.ENABLE_PULLBACK_WATCHLIST", True):
+        # Case A: Price is at $2,008.00 (inside 0.25*ATR corridor $1990-$2010, but outside 0.05% buffer $2001.00)
+        pipeline.services.fetcher.fetch_ohlcv = AsyncMock(return_value={
+            "current_price": 2008.0,
+            "candles_20": [{"open": 2012.0, "high": 2015.0, "low": 2006.0, "close": 2008.0}]
+        })
+        triggered, sym, reason = await pipeline.check_pullback_watchlist()
+        assert triggered is False
+        assert "ETH-USD" in pipeline._pullback_watchlist
 
-    # Case B: Price touches $2,000.50 (within 0.05% narrow buffer $1.00)
-    pipeline.services.fetcher.fetch_ohlcv = AsyncMock(return_value={
-        "current_price": 2000.50,
-        "candles_20": [{"open": 2003.0, "high": 2004.0, "low": 2000.20, "close": 2000.50}]
-    })
-    triggered, sym, reason = await pipeline.check_pullback_watchlist()
-    assert triggered is True
-    assert sym == "ETH-USD"
-    assert "PULLBACK_RETEST" in reason
+        # Case B: Price touches $2,000.50 (within 0.05% narrow buffer $1.00)
+        pipeline.services.fetcher.fetch_ohlcv = AsyncMock(return_value={
+            "current_price": 2000.50,
+            "candles_20": [{"open": 2003.0, "high": 2004.0, "low": 2000.20, "close": 2000.50}]
+        })
+        triggered, sym, reason = await pipeline.check_pullback_watchlist()
+        assert triggered is True
+        assert sym == "ETH-USD"
+        assert "PULLBACK_RETEST" in reason
 
 
 # ==============================================================================
@@ -1038,12 +1039,14 @@ async def test_sentinel_single_unit_r_ratchet():
 # ==============================================================================
 
 @pytest.mark.asyncio
-async def test_ceo_wait_for_pullback_no_instant_same_price_retest():
+async def test_ceo_wait_for_pullback_no_instant_same_price_retest(monkeypatch):
     """
     Verifies that registering CEO_WAIT_FOR_PULLBACK when price already sits on 20 EMA
     sets target_pullback_price strictly better than signal_price by >= min_improve,
     blocks same-price retest after 30s (< 180s cooldown), and triggers only after real improvement.
     """
+    from core.config import config
+    monkeypatch.setattr(config, "ENABLE_PULLBACK_WATCHLIST", True)
     pipeline = Pipeline.__new__(Pipeline)
     pipeline._pullback_watchlist = {}
     pipeline._pullback_context = {}

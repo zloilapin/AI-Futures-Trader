@@ -17,7 +17,9 @@ from agents.risk_manager import RiskManager
 
 @pytest.fixture
 def clean_watchlist_file(tmp_path, monkeypatch):
+    from core.config import config
     monkeypatch.setattr(StateStore, "_base_dir_override", str(tmp_path))
+    monkeypatch.setattr(config, "ENABLE_PULLBACK_WATCHLIST", True)
     yield tmp_path
 
 

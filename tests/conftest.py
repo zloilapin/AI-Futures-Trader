@@ -14,9 +14,12 @@ def isolate_test_state_and_memory(tmp_path):
     Zero pollution of live files in data/memory/* (nado_state.json, diagnostics.json, decision_snapshots.jsonl).
     """
     from core.state_store import StateStore
+    from core.directional_quarantine import directional_quarantine
     
     old_override = StateStore._base_dir_override
     StateStore._base_dir_override = str(tmp_path)
+    directional_quarantine._loaded = False
+    directional_quarantine._stopouts = {"LONG": [], "SHORT": []}
     
     from core.config import config
     old_shadow = getattr(config, 'SHADOW_MODE', False)
@@ -38,6 +41,8 @@ def isolate_test_state_and_memory(tmp_path):
     yield tmp_path
     
     StateStore._base_dir_override = old_override
+    directional_quarantine._loaded = False
+    directional_quarantine._stopouts = {"LONG": [], "SHORT": []}
     config.SHADOW_MODE = old_shadow
     config.ALLOW_FORBIDDEN_STRATEGIES = old_allow_forbidden
     config.ANTI_BOT_MODE = old_anti_bot
