@@ -467,12 +467,22 @@ class TelegramBotListener:
             margin_used = float(pos.get("margin_used", 0.0) or (notional / 6.0) or 1.0)
             pnl_pct = (pnl_usd / margin_used * 100) if margin_used > 0 else 0.0
 
-            if r_mult >= 1.35:
-                phase_str = "Параболический трейлинг >= 1.35R 🚀"
-            elif r_mult >= 0.75 or prot_state in ["BE_ACTIVATED", "TIME_STOP_BE"]:
-                phase_str = "Безубыток Free Ride 0.75R–1.35R 🛡"
+            enable_late_be = bool(getattr(config, "ENABLE_LATE_BE", True))
+            late_be_mfe_r = float(getattr(config, "LATE_BE_MFE_R", 1.5) or 1.5)
+            late_be_lock_r = float(getattr(config, "LATE_BE_LOCK_R", 0.15) or 0.15)
+            is_late_be = (
+                prot_state in ["LATE_BE", "BREAK_EVEN", "SOFTWARE_BREAK_EVEN", "BE_ACTIVATED", "TIME_STOP_BE"]
+                or bool(pos.get("late_be_moved"))
+            )
+            if prot_state in ["TRAILING", "SOFTWARE_TRAILING"]:
+                phase_str = "Трейлинг SL активен 🚀"
+            elif enable_late_be:
+                if is_late_be or r_mult >= late_be_mfe_r:
+                    phase_str = f"Late BE (+{late_be_lock_r:g}R @ {late_be_mfe_r:g}R) 🛡"
+                else:
+                    phase_str = f"Ожидание {late_be_mfe_r:g}R ⏳"
             else:
-                phase_str = "Ожидание 0.75R ⏳"
+                phase_str = "Fixed Structural SL (до TP) 🛡"
 
             is_in_profit = pnl_usd > 0
 
